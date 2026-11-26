@@ -4,7 +4,7 @@ import { useAutoRefresh } from '../hooks/useAutoRefresh'
 import { ConversationDetails, ConversationRetentionSettings } from '../components/ConversationDetails'
 import { ImageBillingCost } from '../components/image-studio/ImageBillingCost'
 import { mediaBillingUnit, type MediaBillingUnit } from '../lib/imageBilling'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { createPortal } from 'react-dom'
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip as RechartsTooltip } from 'recharts'
@@ -44,7 +44,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { Activity, Box, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, DatabaseZap, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, RotateCcw, PlugZap, FlaskConical } from 'lucide-react'
+import { Activity, Box, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, DatabaseZap, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, RotateCcw, PlugZap, FlaskConical, GripVertical } from 'lucide-react'
 
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
@@ -1440,8 +1440,27 @@ const USAGE_COLUMN_DEFINITIONS: Array<{ key: UsageTableColumn; labelKey: string 
   { key: 'time', labelKey: 'usage.tableTime' },
 ]
 
-// 列设置菜单按这个顺序列出可选列，与表头顺序一致。
-const USAGE_TABLE_COLUMN_ORDER: readonly UsageTableColumn[] = USAGE_COLUMN_DEFINITIONS.map((column) => column.key)
+type UsageTableField = UsageTableColumn | 'conversation'
+
+const DEFAULT_USAGE_COLUMN_ORDER: readonly UsageTableField[] = [...USAGE_COLUMN_DEFINITIONS.map((column) => column.key), 'conversation']
+const USAGE_COLUMN_ORDER_KEY = 'codex2api:usage:column-order'
+const RIGHT_ALIGNED_USAGE_COLUMNS = new Set<UsageTableField>(['token', 'cached', 'wsAcquire', 'timing', 'tokensPerSec', 'cost', 'time'])
+const USAGE_COLUMN_HINTS: Partial<Record<UsageTableField, string>> = {
+  wsAcquire: 'usage.wsAcquireTooltip',
+  timing: 'usage.tableTimingHint',
+  tokensPerSec: 'usage.tableTokensPerSecHint',
+}
+
+function getInitialUsageColumnOrder(): readonly UsageTableField[] {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(USAGE_COLUMN_ORDER_KEY) ?? 'null')
+    if (Array.isArray(stored)) {
+      const order = new Set<UsageTableField>(stored.filter((column) => DEFAULT_USAGE_COLUMN_ORDER.includes(column)))
+      return [...order, ...DEFAULT_USAGE_COLUMN_ORDER.filter((column) => !order.has(column))]
+    }
+  } catch { /* ignore */ }
+  return DEFAULT_USAGE_COLUMN_ORDER
+}
 
 const USAGE_VISIBLE_COLUMNS_KEY = 'codex2api:usage:visible-columns'
 const DEFAULT_USAGE_VISIBLE_COLUMNS: Record<UsageTableColumn, boolean> = {
@@ -1539,6 +1558,28 @@ export default function Usage() {
   const pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS
   const searchTimer = useRef<ReturnType<typeof setTimeout>>(null)
   const [visibleColumns, setVisibleColumns] = useState<Record<UsageTableColumn, boolean>>(getInitialUsageVisibleColumns)
+  const [columnOrder, setColumnOrder] = useState(getInitialUsageColumnOrder)
+  const [selectedColumn, setSelectedColumn] = useState<UsageTableField | null>(null)
+  const [dropColumn, setDropColumn] = useState<UsageTableField | null>(null)
+  const draggedColumn = useRef<UsageTableField | null>(null)
+  const columnHandleToFocus = useRef<HTMLButtonElement | null>(null)
+  const configurableColumnOrder = columnOrder.filter((column) => column !== 'conversation')
+  const displayedColumns = columnOrder.filter((column) => column === 'conversation' || visibleColumns[column])
+
+  const moveUsageColumn = (source: UsageTableField, target: UsageTableField) => {
+    if (source === target) return
+    setColumnOrder((current) => {
+      const next = current.filter((column) => column !== source)
+      next.splice(current.indexOf(target), 0, source)
+      return next
+    })
+  }
+
+  const clearColumnDrag = () => {
+    draggedColumn.current = null
+    setDropColumn(null)
+  }
+
   // 列设置菜单与账号管理页共用同一个组件，标签按当前语言从列定义里取。
   const usageColumnLabels = useMemo(
     () => Object.fromEntries(USAGE_COLUMN_DEFINITIONS.map((column) => [column.key, t(column.labelKey)])) as Record<UsageTableColumn, string>,
@@ -1755,6 +1796,15 @@ export default function Usage() {
   useEffect(() => {
     persistUsageVisibleColumns(visibleColumns)
   }, [visibleColumns])
+
+  useLayoutEffect(() => {
+    columnHandleToFocus.current?.focus()
+    columnHandleToFocus.current = null
+  }, [columnOrder])
+
+  useEffect(() => {
+    try { localStorage.setItem(USAGE_COLUMN_ORDER_KEY, JSON.stringify(columnOrder)) } catch { /* ignore */ }
+  }, [columnOrder])
 
   useEffect(() => {
     persistAnalysisVisibility(showAnalysis)
@@ -2336,11 +2386,15 @@ export default function Usage() {
 
                 <div className="ml-auto shrink-0">
                   <ColumnSettingsMenu
-                    columnOrder={USAGE_TABLE_COLUMN_ORDER}
+                    columnOrder={configurableColumnOrder}
                     columns={visibleColumns}
                     labels={usageColumnLabels}
                     onToggle={(key) => setVisibleColumns((current) => ({ ...current, [key]: !current[key] }))}
-                    onReset={() => setVisibleColumns({ ...DEFAULT_USAGE_VISIBLE_COLUMNS })}
+                    onReset={() => {
+                      setVisibleColumns({ ...DEFAULT_USAGE_VISIBLE_COLUMNS })
+                      setColumnOrder(DEFAULT_USAGE_COLUMN_ORDER)
+                      setSelectedColumn(null)
+                    }}
                     title={t('accounts.columnSettings')}
                     resetTitle={t('accounts.columnReset')}
                   />
@@ -2697,218 +2751,256 @@ export default function Usage() {
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      {visibleColumns.status && <TableHead className={usageTableHeadClass}>{t('usage.tableStatus')}</TableHead>}
-                      {visibleColumns.model && <TableHead className={usageTableHeadClass}>{t('usage.tableModel')}</TableHead>}
-                      {visibleColumns.account && <TableHead className={usageTableHeadClass}>{t('usage.tableAccount')}</TableHead>}
-                      {visibleColumns.apiKey && <TableHead className={usageTableHeadClass}>{t('usage.tableApiKey')}</TableHead>}
-                      {visibleColumns.clientIp && <TableHead className={usageTableHeadClass}>{t('usage.tableClientIP')}</TableHead>}
-                      {visibleColumns.userAgent && <TableHead className={usageTableHeadClass}>{t('usage.tableUserAgent')}</TableHead>}
-                      {visibleColumns.endpoint && <TableHead className={usageTableHeadClass}>{t('usage.tableEndpoint')}</TableHead>}
-                      {visibleColumns.type && <TableHead className={usageTableHeadClass}>{t('usage.tableType')}</TableHead>}
-                      {visibleColumns.token && <TableHead className={`${usageTableHeadClass} text-right`}>{t('usage.tableToken')}</TableHead>}
-                      {visibleColumns.cached && <TableHead className={`${usageTableHeadClass} text-right`}>{t('usage.tableCached')}</TableHead>}
-                      {visibleColumns.wsAcquire && <TableHead className={`${usageTableHeadClass} text-right`}><span title={t('usage.wsAcquireTooltip')} className="cursor-help underline decoration-dotted underline-offset-2">{t('usage.tableWsAcquire')}</span></TableHead>}
-                      {visibleColumns.timing && (
-                        <TableHead className={`${usageTableHeadClass} text-right`}>
-                          <span
-                            title={t('usage.tableTimingHint')}
-                            className="cursor-help underline decoration-dotted underline-offset-2"
+                      {displayedColumns.map((column, index) => {
+                        const label = column === 'conversation' ? t('usage.tableConversation') : usageColumnLabels[column]
+                        const hint = USAGE_COLUMN_HINTS[column]
+                        const rightAligned = RIGHT_ALIGNED_USAGE_COLUMNS.has(column)
+                        const source = draggedColumn.current
+                        const showInsertion = source && dropColumn === column
+                        const insertAfter = source && displayedColumns.indexOf(source) < index
+                        return (
+                          <TableHead
+                            key={column}
+                            scope="col"
+                            data-usage-column={column}
+                            className={cn(usageTableHeadClass, rightAligned && 'text-right')}
+                            onDragOver={(event) => {
+                              if (!draggedColumn.current) return
+                              event.preventDefault()
+                              event.dataTransfer.dropEffect = 'move'
+                              setDropColumn(draggedColumn.current === column ? null : column)
+                            }}
+                            onDrop={(event) => {
+                              if (!draggedColumn.current) return
+                              event.preventDefault()
+                              moveUsageColumn(draggedColumn.current, column)
+                              clearColumnDrag()
+                            }}
                           >
-                            {t('usage.tableTiming')}
-                          </span>
-                        </TableHead>
-                      )}
-                      {visibleColumns.tokensPerSec && (
-                        <TableHead className={`${usageTableHeadClass} text-right`}>
-                          <span
-                            title={t('usage.tableTokensPerSecHint')}
-                            className="cursor-help underline decoration-dotted underline-offset-2"
-                          >
-                            {t('usage.tableTokensPerSec')}
-                          </span>
-                        </TableHead>
-                      )}
-                      {visibleColumns.cost && <TableHead className={`${usageTableHeadClass} text-right`}>{t('usage.tableCost')}</TableHead>}
-                      {visibleColumns.error && <TableHead className={usageTableHeadClass}>{t('usage.tableError')}</TableHead>}
-                      {visibleColumns.time && <TableHead className={`${usageTableHeadClass} text-right`}>{t('usage.tableTime')}</TableHead>}
-                      <TableHead className={usageTableHeadClass}>对话</TableHead>
+                            <span className="inline-flex items-center gap-1 align-middle">
+                              <button
+                                type="button"
+                                draggable
+                                aria-label={t('usage.moveColumn', { column: label })}
+                                aria-pressed={selectedColumn === column}
+                                title={t('usage.moveColumnHint')}
+                                className="inline-flex size-6 shrink-0 cursor-grab items-center justify-center rounded hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing aria-pressed:bg-primary/10 aria-pressed:text-primary"
+                                onDragStart={(event) => {
+                                  draggedColumn.current = column
+                                  setSelectedColumn(null)
+                                  event.dataTransfer.effectAllowed = 'move'
+                                  event.dataTransfer.setData('text/plain', label)
+                                }}
+                                onDragEnd={clearColumnDrag}
+                                onClick={() => {
+                                  if (selectedColumn) {
+                                    moveUsageColumn(selectedColumn, column)
+                                    setSelectedColumn(null)
+                                  } else {
+                                    setSelectedColumn(column)
+                                  }
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Escape') setSelectedColumn(null)
+                                  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+                                  event.preventDefault()
+                                  const target = displayedColumns[index + (event.key === 'ArrowLeft' ? -1 : 1)]
+                                  if (target) {
+                                    columnHandleToFocus.current = event.currentTarget
+                                    moveUsageColumn(column, target)
+                                    setSelectedColumn(null)
+                                  }
+                                }}
+                              >
+                                <GripVertical aria-hidden="true" className="size-3.5" />
+                              </button>
+                              <span title={hint ? t(hint) : undefined} className={hint && 'cursor-help underline decoration-dotted underline-offset-2'}>{label}</span>
+                            </span>
+                            {showInsertion && <span aria-hidden="true" className={cn('pointer-events-none absolute inset-y-1 w-0.5 rounded-full bg-primary', insertAfter ? 'right-0' : 'left-0')} />}
+                          </TableHead>
+                        )
+                      })}
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {logs.map((log: UsageLog) => {
+                    {logs.map((log) => {
+                      const rowKey = logRowKeys.get(log.id)!
                       return (
-                      <AnimatedUsageLog key={logRowKeys.get(log.id)} log={log}>{(log) => <TableRow className={cn(insertedLogKeys.has(logRowKeys.get(log.id)!) && 'usage-log-insert')} data-request-state={log.request_state || 'completed'}>
-                        {visibleColumns.status && <TableCell>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={log.request_state === 'running'}
-                              onClick={() => { setFilterStatus(String(log.status_code) as UsageStatusFilter); setPage(1) }}
-                              className="rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                              title={t('usage.filterByStatus', { status: log.status_code })}
-                            >
-                              <StatusCodeBadge log={log} />
-                            </button>
-                            {log.upstream_error_kind === 'cyber_policy' ? <CyberPolicyDetailButton log={log} /> : null}
-                          </div>
-                        </TableCell>}
-                        {visibleColumns.model && <TableCell>
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            {log.via_websocket && (
-                              <Badge
-                                variant="outline"
-                                title="WebSocket"
-                                className="text-[11px] font-semibold uppercase border-transparent bg-cyan-500/12 text-cyan-600 dark:bg-cyan-500/20 dark:text-cyan-400"
-                              >
-                                ws
-                              </Badge>
-                            )}
-                            <Badge
-                              variant="outline"
-                              className={`${usageTableBadgeClass} ${usageClickableFilterClass} ${log.ultra ? 'usage-ultra-model' : ''} ${filterModel === log.model ? 'border-primary/50 text-primary' : ''}`}
-                              role="button"
-                              tabIndex={0}
-                              title={usageRequestedModelTitle(
-                                log,
-                                t('usage.ultraModeHint'),
-                                t('usage.filterByModelHint', { model: log.model || '-' }),
+                        <AnimatedUsageLog key={rowKey} log={log}>{(log) => {
+                          const cells: Record<UsageTableField, ReactNode> = {
+                            status: <TableCell>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={log.request_state === 'running'}
+                                  onClick={() => { setFilterStatus(String(log.status_code) as UsageStatusFilter); setPage(1) }}
+                                  className="rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                  title={t('usage.filterByStatus', { status: log.status_code })}
+                                >
+                                  <StatusCodeBadge log={log} />
+                                </button>
+                                {log.upstream_error_kind === 'cyber_policy' ? <CyberPolicyDetailButton log={log} /> : null}
+                              </div>
+                            </TableCell>,
+                            model: <TableCell>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {log.via_websocket && (
+                                  <Badge
+                                    variant="outline"
+                                    title="WebSocket"
+                                    className="text-[11px] font-semibold uppercase border-transparent bg-cyan-500/12 text-cyan-600 dark:bg-cyan-500/20 dark:text-cyan-400"
+                                  >
+                                    ws
+                                  </Badge>
+                                )}
+                                <Badge
+                                  variant="outline"
+                                  className={`${usageTableBadgeClass} ${usageClickableFilterClass} ${log.ultra ? 'usage-ultra-model' : ''} ${filterModel === log.model ? 'border-primary/50 text-primary' : ''}`}
+                                  role="button"
+                                  tabIndex={0}
+                                  title={usageRequestedModelTitle(
+                                    log,
+                                    t('usage.ultraModeHint'),
+                                    t('usage.filterByModelHint', { model: log.model || '-' }),
+                                  )}
+                                  onClick={() => toggleModelFilter(log.model)}
+                                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleModelFilter(log.model) } }}
+                                >
+                                  {(log.channel === 'codex' || log.channel === 'grok' || log.channel === 'antigravity' || log.channel === 'claude' || log.channel === 'kiro') && (
+                                    <ChannelLogo
+                                      channel={log.channel}
+                                      size={13}
+                                      className="mr-1"
+                                      title={log.channel === 'grok' ? 'Grok' : log.channel === 'antigravity' ? 'Antigravity' : log.channel === 'claude' ? 'Claude' : log.channel === 'kiro' ? 'Kiro' : 'Codex'}
+                                    />
+                                  )}
+                                  {log.model || '-'}
+                                </Badge>
+                                <ReasoningEffortBadge effort={log.reasoning_effort} effectiveEffort={log.effective_reasoning_effort} />
+                                {isImageUsageLog(log) && (
+                                  <ImageUsageBadge log={log} />
+                                )}
+                                {isFastTier(log.billing_service_tier || log.service_tier) && (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[11px] font-semibold gap-0.5 border-transparent bg-blue-500/12 text-blue-600 dark:bg-blue-500/20 dark:text-blue-400"
+                                    title={`${t('usage.billingTier')}: ${formatServiceTierLabel(t, log.billing_service_tier || log.service_tier)}`}
+                                  >
+                                    <Zap className="size-3" />
+                                    {formatServiceTierLabel(t, log.billing_service_tier || log.service_tier)}
+                                  </Badge>
+                                )}
+                                {showUpstreamModelMismatch && log.upstream_model_mismatch === true && log.upstream_response_model && (
+                                  <UpstreamResponseModelBadge log={log} sentModel={log.effective_model || log.model} />
+                                )}
+                              </div>
+                            </TableCell>,
+                            account: <TableCell className={`${usageTableTextClass} text-muted-foreground`}>
+                              {log.account_id > 0 ? (
+                                <button
+                                  type="button"
+                                  className={`block max-w-[180px] truncate whitespace-nowrap text-left ${usageClickableFilterClass} ${filterAccountId === String(log.account_id) ? 'text-primary' : ''}`}
+                                  title={t('usage.filterByAccountHint', { account: formatUsageAccountTitle(log) })}
+                                  onClick={() => toggleAccountFilter(log)}
+                                >
+                                  {formatUsageAccountLabel(log)}
+                                </button>
+                              ) : (
+                                <span className="block max-w-[180px] truncate whitespace-nowrap" title={formatUsageAccountTitle(log)}>
+                                  {formatUsageAccountLabel(log)}
+                                </span>
                               )}
-                              onClick={() => toggleModelFilter(log.model)}
-                              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleModelFilter(log.model) } }}
-                            >
-                              {(log.channel === 'codex' || log.channel === 'grok' || log.channel === 'antigravity' || log.channel === 'claude' || log.channel === 'kiro') && (
-                                <ChannelLogo
-                                  channel={log.channel}
-                                  size={13}
-                                  className="mr-1"
-                                  title={log.channel === 'grok' ? 'Grok' : log.channel === 'antigravity' ? 'Antigravity' : log.channel === 'claude' ? 'Claude' : log.channel === 'kiro' ? 'Kiro' : 'Codex'}
+                            </TableCell>,
+                            apiKey: <TableCell className={`${usageTableTextClass} text-muted-foreground`}>
+                              <span className="block max-w-[180px] truncate whitespace-nowrap font-mono text-[12px]" title={formatUsageAPIKeyLabel(log.api_key_name, log.api_key_masked) || t('usage.unknownApiKey')}>
+                                {formatUsageAPIKeyLabel(log.api_key_name, log.api_key_masked) || t('usage.unknownApiKey')}
+                              </span>
+                            </TableCell>,
+                            clientIp: <TableCell className={`${usageTableMonoClass} text-muted-foreground whitespace-nowrap`}>
+                              <span title={log.client_ip || '-'}>
+                                {log.client_ip || '-'}
+                              </span>
+                            </TableCell>,
+                            userAgent: <TableCell>
+                              <UserAgentCell log={log} />
+                            </TableCell>,
+                            endpoint: <TableCell>
+                              <div
+                                className={`${usageTableMonoClass} leading-relaxed`}
+                                // 中转/Grok 账号的完整上游 URL 收进 tooltip，列内只显示入站端点
+                                title={
+                                  log.upstream_endpoint && log.upstream_endpoint !== log.inbound_endpoint
+                                    ? `→ ${log.upstream_endpoint}`
+                                    : undefined
+                                }
+                              >
+                                <UsageEndpointText value={log.inbound_endpoint || log.endpoint || '-'} />
+                              </div>
+                            </TableCell>,
+                            type: <TableCell>
+                              <div className="flex flex-col items-start gap-1.5">
+                                <StreamBadge stream={log.stream} />
+                                <UsageDaybreakBadge program={log.daybreak_program} />
+                                <CompactionBadges
+                                  compact={log.compact}
+                                  hasCompactionHistory={log.has_compaction_history}
                                 />
-                              )}
-                              {log.model || '-'}
-                            </Badge>
-                            <ReasoningEffortBadge effort={log.reasoning_effort} effectiveEffort={log.effective_reasoning_effort} />
-                            {isImageUsageLog(log) && (
-                              <ImageUsageBadge log={log} />
-                            )}
-                            {isFastTier(log.billing_service_tier || log.service_tier) && (
-                              <Badge
-                                variant="outline"
-                                className="text-[11px] font-semibold gap-0.5 border-transparent bg-blue-500/12 text-blue-600 dark:bg-blue-500/20 dark:text-blue-400"
-                                title={`${t('usage.billingTier')}: ${formatServiceTierLabel(t, log.billing_service_tier || log.service_tier)}`}
-                              >
-                                <Zap className="size-3" />
-                                {formatServiceTierLabel(t, log.billing_service_tier || log.service_tier)}
-                              </Badge>
-                            )}
-                            {showUpstreamModelMismatch && log.upstream_model_mismatch === true && log.upstream_response_model && (
-                              <UpstreamResponseModelBadge log={log} sentModel={log.effective_model || log.model} />
-                            )}
-                          </div>
-                        </TableCell>}
-                        {visibleColumns.account && <TableCell className={`${usageTableTextClass} text-muted-foreground`}>
-                          {log.account_id > 0 ? (
-                            <button
-                              type="button"
-                              className={`block max-w-[180px] truncate whitespace-nowrap text-left ${usageClickableFilterClass} ${filterAccountId === String(log.account_id) ? 'text-primary' : ''}`}
-                              title={t('usage.filterByAccountHint', { account: formatUsageAccountTitle(log) })}
-                              onClick={() => toggleAccountFilter(log)}
-                            >
-                              {formatUsageAccountLabel(log)}
-                            </button>
-                          ) : (
-                            <span className="block max-w-[180px] truncate whitespace-nowrap" title={formatUsageAccountTitle(log)}>
-                              {formatUsageAccountLabel(log)}
-                            </span>
-                          )}
-                        </TableCell>}
-                        {visibleColumns.apiKey && <TableCell className={`${usageTableTextClass} text-muted-foreground`}>
-                          <span className="block max-w-[180px] truncate whitespace-nowrap font-mono text-[12px]" title={formatUsageAPIKeyLabel(log.api_key_name, log.api_key_masked) || t('usage.unknownApiKey')}>
-                            {formatUsageAPIKeyLabel(log.api_key_name, log.api_key_masked) || t('usage.unknownApiKey')}
-                          </span>
-                        </TableCell>}
-                        {visibleColumns.clientIp && <TableCell className={`${usageTableMonoClass} text-muted-foreground whitespace-nowrap`}>
-                          <span title={log.client_ip || '-'}>
-                            {log.client_ip || '-'}
-                          </span>
-                        </TableCell>}
-                        {visibleColumns.userAgent && <TableCell>
-                          <UserAgentCell log={log} />
-                        </TableCell>}
-                        {visibleColumns.endpoint && <TableCell>
-                          <div
-                            className={`${usageTableMonoClass} leading-relaxed`}
-                            // 中转/Grok 账号的完整上游 URL 收进 tooltip，列内只显示入站端点
-                            title={
-                              log.upstream_endpoint && log.upstream_endpoint !== log.inbound_endpoint
-                                ? `→ ${log.upstream_endpoint}`
-                                : undefined
-                            }
-                          >
-                            <UsageEndpointText value={log.inbound_endpoint || log.endpoint || '-'} />
-                          </div>
-                        </TableCell>}
-                        {visibleColumns.type && <TableCell>
-                          <div className="flex flex-col items-start gap-1.5">
-                            <StreamBadge stream={log.stream} />
-                            <UsageDaybreakBadge program={log.daybreak_program} />
-                            <CompactionBadges
-                              compact={log.compact}
-                              hasCompactionHistory={log.has_compaction_history}
-                            />
-                            <InternalRequestBadge log={log} />
-                          </div>
-                        </TableCell>}
-                        {visibleColumns.token && <TableCell className="text-right">
-                          {log.status_code < 400 && (log.input_tokens > 0 || log.output_tokens > 0) ? (
-                            <div className={`${usageTableMonoClass} whitespace-nowrap leading-relaxed`}>
-                              <UsageInputTokenCount log={log} />
-                              <span className="mx-1 text-border">|</span>
-                              <span className="text-emerald-500">↑{formatTokens(log.output_tokens, true)}</span>
-                              {(log.reasoning_tokens > 0 || log.request_state === 'running') && (
-                                <>
+                                <InternalRequestBadge log={log} />
+                              </div>
+                            </TableCell>,
+                            token: <TableCell className="text-right">
+                              {log.status_code < 400 && (log.input_tokens > 0 || log.output_tokens > 0) ? (
+                                <div className={`${usageTableMonoClass} whitespace-nowrap leading-relaxed`}>
+                                  <UsageInputTokenCount log={log} />
                                   <span className="mx-1 text-border">|</span>
-                                  <span className="text-amber-500 inline-flex items-center gap-0.5"><Brain className="size-3.5 inline" />{log.request_state === 'running' && !log.reasoning_tokens_known ? '—' : formatTokens(log.reasoning_tokens, true)}</span>
-                                </>
+                                  <span className="text-emerald-500">↑{formatTokens(log.output_tokens, true)}</span>
+                                  {(log.reasoning_tokens > 0 || log.request_state === 'running') && (
+                                    <>
+                                      <span className="mx-1 text-border">|</span>
+                                      <span className="text-amber-500 inline-flex items-center gap-0.5"><Brain className="size-3.5 inline" />{log.request_state === 'running' && !log.reasoning_tokens_known ? '—' : formatTokens(log.reasoning_tokens, true)}</span>
+                                    </>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className={`${usageTableMonoClass} text-muted-foreground/50`}>-</span>
                               )}
-                            </div>
-                          ) : (
-                            <span className={`${usageTableMonoClass} text-muted-foreground/50`}>-</span>
-                          )}
-                        </TableCell>}
-                        {visibleColumns.cached && <TableCell className="text-right">
-                          <UsageCacheBadges log={log} />
-                        </TableCell>}
-                        {visibleColumns.wsAcquire && <TableCell className="text-right">
-                          {(log.ws_acquire_ms ?? 0) > 0 ? (
-                            <span
-                              className={`${usageTableMonoClass} ${(log.ws_acquire_ms as number) > 5000 ? 'text-red-500' : (log.ws_acquire_ms as number) > 1000 ? 'text-amber-500' : 'text-muted-foreground'}`}
-                              title={t('usage.wsAcquireTooltip')}
-                            >
-                              {(log.ws_acquire_ms as number) > 1000 ? `${((log.ws_acquire_ms as number) / 1000).toFixed(1)}s` : `${log.ws_acquire_ms}ms`}
-                            </span>
-                          ) : <span className={`${usageTableMonoClass} text-muted-foreground/50`}>-</span>}
-                        </TableCell>}
-                        {visibleColumns.timing && (
-                          <TableCell className="text-right">
-                            <TimingCell log={log} />
-                          </TableCell>
-                        )}
-                        {visibleColumns.tokensPerSec && (
-                          <TableCell className="text-right">
-                            <TokensPerSecCell log={log} />
-                          </TableCell>
-                        )}
-                        {visibleColumns.cost && <TableCell className="text-right">
-                          <UsageCostCell log={log} usdPerPercent={quotaRates.get(log.quota_plan ?? '')} />
-                        </TableCell>}
-                        {visibleColumns.error && <TableCell>
-                          <UsageErrorSummaryCell log={log} />
-                        </TableCell>}
-                        {visibleColumns.time && <TableCell className={`${usageTableMonoClass} text-right whitespace-nowrap`}>
-                          <UsageTimeCell value={log.created_at} />
-                        </TableCell>}
-                      <TableCell>{log.id > 0 && <ConversationDetails logId={log.id} />}</TableCell>
-                      </TableRow>}</AnimatedUsageLog>
+                            </TableCell>,
+                            cached: <TableCell className="text-right">
+                              <UsageCacheBadges log={log} />
+                            </TableCell>,
+                            wsAcquire: <TableCell className="text-right">
+                              {(log.ws_acquire_ms ?? 0) > 0 ? (
+                                <span
+                                  className={`${usageTableMonoClass} ${(log.ws_acquire_ms as number) > 5000 ? 'text-red-500' : (log.ws_acquire_ms as number) > 1000 ? 'text-amber-500' : 'text-muted-foreground'}`}
+                                  title={t('usage.wsAcquireTooltip')}
+                                >
+                                  {(log.ws_acquire_ms as number) > 1000 ? `${((log.ws_acquire_ms as number) / 1000).toFixed(1)}s` : `${log.ws_acquire_ms}ms`}
+                                </span>
+                              ) : <span className={`${usageTableMonoClass} text-muted-foreground/50`}>-</span>}
+                            </TableCell>,
+                            timing: <TableCell className="text-right">
+                              <TimingCell log={log} />
+                            </TableCell>,
+                            tokensPerSec: <TableCell className="text-right">
+                              <TokensPerSecCell log={log} />
+                            </TableCell>,
+                            cost: <TableCell className="text-right">
+                              <UsageCostCell log={log} usdPerPercent={quotaRates.get(log.quota_plan ?? '')} />
+                            </TableCell>,
+                            error: <TableCell>
+                              <UsageErrorSummaryCell log={log} />
+                            </TableCell>,
+                            time: <TableCell className={`${usageTableMonoClass} text-right whitespace-nowrap`}>
+                              <UsageTimeCell value={log.created_at} />
+                            </TableCell>,
+                            conversation: <TableCell>{log.id > 0 && <ConversationDetails logId={log.id} />}</TableCell>,
+                          }
+                          return (
+                            <TableRow className={cn(insertedLogKeys.has(rowKey) && 'usage-log-insert')} data-request-state={log.request_state || 'completed'}>
+                              {displayedColumns.map((column) => <Fragment key={column}>{cells[column]}</Fragment>)}
+                            </TableRow>
+                          )
+                        }}</AnimatedUsageLog>
                       )
                     })}
                   </TableBody>
