@@ -613,7 +613,8 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
   const plan = quotaPlans.find((item) => item.plan === selectedPlan) ?? quotaPlans[0]
   const hasAmount = stats.some((item) => safeNumber(item.user_billed) > 0)
   const fallbackMetric = hasAmount ? 'amount' : 'requests'
-  const metric = selectedMetric === 'quota' && !plan ? fallbackMetric : selectedMetric ?? fallbackMetric
+  const defaultMetric = plan ? 'quota' : fallbackMetric
+  const metric = selectedMetric === 'quota' && !plan ? fallbackMetric : selectedMetric ?? defaultMetric
   const isQuota = metric === 'quota'
   const { items, total } = buildModelShareData(isQuota ? plan?.models ?? [] : stats, metric, t('usage.modelStatsOther'))
   const metricLabel = t(modelMetricLabels[metric])
@@ -629,7 +630,7 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
   const chartValue = !isQuota && centerValue.length > 10
     ? `${metric === 'amount' ? '$' : ''}${formatTokens(total, false)}`
     : centerValue
-  const metrics: ModelShareMetric[] = plan ? ['amount', 'requests', 'quota'] : ['amount', 'requests']
+  const metrics: ModelShareMetric[] = plan ? ['quota', 'amount', 'requests'] : ['amount', 'requests']
 
   return (
     <PanelShell className="usage-model-panel">
