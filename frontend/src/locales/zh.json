@@ -2893,6 +2893,7 @@
     "showAnalysis": "显示分析",
     "hideAnalysis": "隐藏分析",
     "modelPieQuota": "按百分比",
+    "requestQuotaUsed": "周额度 {{percent}}",
     "modelQuotaWindow": "7 天额度",
     "modelQuotaPlan": "套餐",
     "modelQuotaRate": "每 1% ≈ {{amount}}",

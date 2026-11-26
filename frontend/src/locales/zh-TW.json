@@ -2058,6 +2058,7 @@
     "usageAnalysis": "用量分析",
     "modelStatsDesc": "主要模型的請求、Token 與金額分布。",
     "modelPieQuota": "按百分比",
+    "requestQuotaUsed": "週額度 {{percent}}",
     "modelQuotaWindow": "7 天額度",
     "modelQuotaPlan": "方案",
     "modelQuotaRate": "每 1% ≈ {{amount}}",

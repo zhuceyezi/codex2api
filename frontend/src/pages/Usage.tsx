@@ -404,7 +404,27 @@ function formatServiceTierLabel(t: ReturnType<typeof useTranslation>['t'], tier?
   return normalized
 }
 
-function UsageCostCell({ log }: { log: UsageLog }) {
+function UsageCostCell({ log, usdPerPercent }: { log: UsageLog; usdPerPercent?: number }) {
+  const { t, i18n } = useTranslation()
+  const accountCost = safeNumber(log.account_billed)
+  if (!usdPerPercent || usdPerPercent <= 0 || accountCost <= 0 ||
+      log.status_code >= 400 || log.request_state === 'running') {
+    return <UsagePrice log={log} />
+  }
+  const percent = accountCost / usdPerPercent
+  const formatted = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 4 }).format(percent)
+  const quotaLabel = percent < 0.0001 ? '<0.0001%' : `≈${formatted}%`
+  return (
+    <div>
+      <UsagePrice log={log} />
+      <div className="px-1.5 text-[11px] leading-tight tabular-nums text-muted-foreground whitespace-nowrap">
+        {t('usage.requestQuotaUsed', { percent: quotaLabel })}
+      </div>
+    </div>
+  )
+}
+
+function UsagePrice({ log }: { log: UsageLog }) {
   const { t } = useTranslation()
   if (log.request_state === 'running' && (!log.progress_available || mediaBillingUnit(log.effective_model || log.model))) return <span className="text-muted-foreground" title={t('usage.pendingMetrics')}>—</span>
   const mediaUnit = mediaBillingUnit(log.effective_model || log.model)
@@ -1740,6 +1760,7 @@ export default function Usage() {
   }, [showAnalysis])
 
   const { stats, settings } = data
+  const quotaRates = new Map(stats?.quota_plans?.map(({ plan, usd_per_percent }) => [plan, usd_per_percent]))
   // 卡片还停留在上一组筛选的结果上:加载中先压暗,加载失败(慢库超时等)就遮住旧数字,
   // 不能让旧区间的数字顶着新区间的标签显示。
   const statsOutdated = data.version !== statsFiltersVersion
@@ -2657,7 +2678,7 @@ export default function Usage() {
                             <div className="rounded-lg border border-border/70 bg-card/60 px-2.5 py-2">
                               <div className="text-[11px] font-semibold text-muted-foreground">{t('usage.tableCost')}</div>
                               <div className="mt-1">
-                                <UsageCostCell log={log} />
+                                <UsageCostCell log={log} usdPerPercent={quotaRates.get(log.quota_plan ?? '')} />
                               </div>
                             </div>
                           )}
@@ -2877,7 +2898,7 @@ export default function Usage() {
                           </TableCell>
                         )}
                         {visibleColumns.cost && <TableCell className="text-right">
-                          <UsageCostCell log={log} />
+                          <UsageCostCell log={log} usdPerPercent={quotaRates.get(log.quota_plan ?? '')} />
                         </TableCell>}
                         {visibleColumns.error && <TableCell>
                           <UsageErrorSummaryCell log={log} />

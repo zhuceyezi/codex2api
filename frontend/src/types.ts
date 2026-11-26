@@ -3666,6 +3666,7 @@ export interface APIKeyAccountStatsResponse {
 export type UserBillingMode = 'token' | 'per_image' | 'per_video' | 'per_second'
 
 export interface UsageLog {
+  quota_plan?: string
   progress_available?: boolean
   usage_estimated?: boolean
   reasoning_tokens_known?: boolean
