@@ -6864,7 +6864,7 @@
     "payloadRules": "Payload Rewrite Rules",
     "payloadRulesDesc": "Conditionally rewrite upstream request bodies: append/override the instructions system prompt, override service_tier, remap reasoning effort, etc.",
     "payloadRulesWarning": "Overriding instructions replaces the official Codex CLI system prompt and may affect its tool-calling behavior; rewriting instructions also invalidates the upstream prompt cache, so keep rule text stable. Image generation requests are not affected.",
-    "payloadRulesHint": "Rule groups: default (set when missing) / override (always set) / append (string concat) / filter (remove fields), plus *_raw raw-JSON variants. Gates: models wildcards, headers, match / not_match / exist / not_exist. Protected fields (model, stream, input, store, prompt_cache_key) cannot be rewritten.",
+    "payloadRulesHint": "Rule groups: default (set when missing) / override (always set) / append (string concat) / filter (remove fields), plus *_raw raw-JSON variants. Gates: models wildcards, headers, match / not_match / exist / not_exist. A model-only override runs before account selection. Protected fields include stream, input, store, and prompt_cache_key.",
     "payloadRulesJsonError": "Invalid JSON",
     "payloadRulesObserved": "Observed client instructions samples",
     "payloadRulesObservedDesc": "The gateway has no default system prompt of its own — instructions pass through from clients. Recent originals (pre-rewrite) are shown here as reference for writing append/override rules.",
@@ -7358,8 +7358,8 @@
       "protected": {
         "title": "Protected fields",
         "p1": "These fields cannot be rewritten, so scheduling and protocol stay safe:",
-        "b1": "model, stream, input, store, prompt_cache_key.",
-        "b2": "Rewrite business fields instead (instructions, service_tier, reasoning.effort, text.verbosity, …).",
+        "b1": "stream, input, store, prompt_cache_key.",
+        "b2": "Use a model-only override to change the model before account selection. Match on request fields such as reasoning.effort.",
         "b3": "Use dotted paths for nested fields, e.g. reasoning.effort.",
         "callout": "If a rule seems ignored, check protected fields, overly strict gates, and whether you clicked Save."
       },

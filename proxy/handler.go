@@ -4214,9 +4214,11 @@ func (h *Handler) Responses(c *gin.Context) {
 		}
 	} else if nativeRemoteCompactionV2 {
 		rawBody, requestModel, mappedModel, mappingApplied = h.applyConfiguredCompactModelMappingToBody(rawBody, supportedModels)
+		rawBody, mappedModel, mappingApplied = h.applyPayloadModelOverride(c, rawBody, mappedModel, mappingApplied, supportedModels)
 	} else {
 		rememberDaybreakRequest(c, rawBody)
 		rawBody, requestModel, mappedModel, mappingApplied = h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+		rawBody, mappedModel, mappingApplied = h.applyPayloadModelOverride(c, rawBody, mappedModel, mappingApplied, supportedModels)
 	}
 	rawBody, _ = normalizePortableResponsesCompactionHistory(rawBody)
 	setRawRequestBody(c, rawBody)
@@ -6418,6 +6420,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	// 先让全局/渠道映射看到客户端原始模型（包括 -openai-compact 别名）；
 	// 没有命中映射时，再按兼容规则剥离后缀。
 	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredCompactModelMappingToBody(rawBody, supportedModels)
+	rawBody, mappedModel, mappingApplied = h.applyPayloadModelOverride(c, rawBody, mappedModel, mappingApplied, supportedModels)
 	rawBody, _ = normalizePortableResponsesCompactionHistory(rawBody)
 	setRawRequestBody(c, rawBody)
 
@@ -7308,6 +7311,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	supportedModels := h.supportedModelIDs(c.Request.Context())
 	rememberDaybreakRequest(c, rawBody)
 	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+	rawBody, mappedModel, mappingApplied = h.applyPayloadModelOverride(c, rawBody, mappedModel, mappingApplied, supportedModels)
 
 	// Validate request
 	validator := api.NewValidator(rawBody)

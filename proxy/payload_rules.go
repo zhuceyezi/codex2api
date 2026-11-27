@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/security"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -52,7 +54,7 @@ import (
 //	}
 //
 // api_key_* / group_* 依赖请求身份（PayloadRuleIdentity）：无身份的内部/未鉴权路径下，
-// 凡配置了任一 key/组门的规则一律不匹配（fail-closed）。compact/relay 端点不套用本引擎。
+// 凡配置了任一 key/组门的规则一律不匹配（fail-closed）。除独立的模型覆盖外，compact/relay 端点不套用本引擎。
 //
 // 注意 group_* 与 account_group_* 的语义区别（issue #410）：
 //   - group_*         匹配该 Key **允许使用**的账号组，与本次实际调度到哪个账号无关；
@@ -65,7 +67,7 @@ import (
 
 // payloadProtectedRoots 是禁止改写的字段根：网关的调度、计费、会话隔离与
 // WS 帧协议依赖这些字段，规则应用又发生在选号之后，改写会造成状态错位。
-// 模型改写请使用现成的模型映射功能。
+// 仅覆盖 model 的独立规则在调度前执行。
 var payloadProtectedRoots = map[string]struct{}{
 	"model":            {},
 	"stream":           {},
@@ -91,12 +93,14 @@ type PayloadRule struct {
 	AccountGroupNames []string       `json:"account_group_names,omitempty"`
 	AccountPlans      []string       `json:"account_plans,omitempty"`
 	Match             map[string]any `json:"match,omitempty"`
-	NotMatch    map[string]any `json:"not_match,omitempty"`
-	Exist       []string       `json:"exist,omitempty"`
-	NotExist    []string       `json:"not_exist,omitempty"`
+	NotMatch          map[string]any `json:"not_match,omitempty"`
+	Exist             []string       `json:"exist,omitempty"`
+	NotExist          []string       `json:"not_exist,omitempty"`
 	// Params 动作参数：default/override/append 为 路径→值 map，
 	// default_raw/override_raw 值须为合法 JSON 字符串，filter 为路径数组。
 	Params json.RawMessage `json:"params"`
+
+	modelTarget string
 }
 
 // PayloadRuleIdentity 承载请求的下游身份，供 api_key_* / group_* / account_* 匹配门
@@ -162,6 +166,8 @@ type PayloadRuleSet struct {
 	OverrideRaw []PayloadRule `json:"override_raw,omitempty"`
 	Append      []PayloadRule `json:"append,omitempty"`
 	Filter      []PayloadRule `json:"filter,omitempty"`
+
+	modelOverrides []*PayloadRule
 }
 
 // IsEmpty 报告规则集是否没有任何规则。
@@ -209,19 +215,23 @@ func ParsePayloadRulesJSON(raw string) (*PayloadRuleSet, error) {
 	groups := []struct {
 		name  string
 		rules []PayloadRule
-		kind  string // map / raw / filter / append
+		kind  string // map / override / raw / filter / append
 	}{
 		{"default", rs.Default, "map"},
 		{"default_raw", rs.DefaultRaw, "raw"},
-		{"override", rs.Override, "map"},
+		{"override", rs.Override, "override"},
 		{"override_raw", rs.OverrideRaw, "raw"},
 		{"append", rs.Append, "append"},
 		{"filter", rs.Filter, "filter"},
 	}
 	for _, g := range groups {
 		for i := range g.rules {
-			if err := validatePayloadRuleParams(&g.rules[i], g.kind); err != nil {
+			rule := &g.rules[i]
+			if err := validatePayloadRuleParams(rule, g.kind); err != nil {
 				return nil, fmt.Errorf("%s[%d]: %w", g.name, i, err)
+			}
+			if rule.modelTarget != "" {
+				rs.modelOverrides = append(rs.modelOverrides, rule)
 			}
 		}
 	}
@@ -254,7 +264,7 @@ func validatePayloadRuleParams(rule *PayloadRule, kind string) error {
 			return fmt.Errorf("params 路径不能为空")
 		}
 		if isProtectedPayloadPath(path) {
-			return fmt.Errorf("字段 %q 受保护，不允许改写（模型改写请使用模型映射功能）", path)
+			return fmt.Errorf("字段 %q 受保护，不允许在此规则中改写", path)
 		}
 		return nil
 	}
@@ -308,6 +318,17 @@ func validatePayloadRuleParams(rule *PayloadRule, kind string) error {
 		}
 		if len(params) == 0 {
 			return fmt.Errorf("params 不能为空")
+		}
+		if value, ok := params["model"]; kind == "override" && ok {
+			target, _ := value.(string)
+			if len(params) != 1 || target == "" || security.ValidateModelName(target) != nil {
+				return fmt.Errorf("模型覆盖须单独设置 model，且值须为有效模型名")
+			}
+			if len(rule.AccountGroupIDs)+len(rule.AccountGroupNames)+len(rule.AccountPlans) != 0 {
+				return fmt.Errorf("模型覆盖在调度前执行，不能按已选账号匹配")
+			}
+			rule.modelTarget = target
+			return nil
 		}
 		for p := range params {
 			if err := checkPath(p); err != nil {
@@ -476,6 +497,30 @@ func payloadValueEquals(result gjson.Result, want any) bool {
 	return reflect.DeepEqual(result.Value(), want)
 }
 
+// applyPayloadModelOverride applies model-only overrides before validation and account selection.
+func (h *Handler) applyPayloadModelOverride(c *gin.Context, body []byte, model string, mapped bool, supportedModels []string) ([]byte, string, bool) {
+	rules := CurrentPayloadRules()
+	if rules == nil || len(rules.modelOverrides) == 0 || !modelIDInList(model, supportedModels) ||
+		gjson.GetBytes(body, "model").Type != gjson.String || !gjson.ValidBytes(body) {
+		return body, model, mapped
+	}
+	original := model
+	identity := h.payloadRuleIdentity(c)
+	for _, rule := range rules.modelOverrides {
+		if payloadRuleMatches(rule, body, original, c.Request.Header, identity) {
+			model = rule.modelTarget
+		}
+	}
+	if model == original {
+		return body, original, mapped
+	}
+	updated, err := sjson.SetBytes(body, "model", model)
+	if err != nil {
+		return body, original, mapped
+	}
+	return updated, model, true
+}
+
 // ApplyPayloadRulesToBody 按当前规则集改写请求体。model 为映射后的生效模型，
 // headers 为入站请求头，identity 为请求身份（可为 nil）。
 // 改写失败的单条动作跳过，不影响其余规则。
@@ -489,7 +534,7 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 	applyMapRules := func(rules []PayloadRule, onlyIfMissing bool) {
 		for i := range rules {
 			rule := &rules[i]
-			if !payloadRuleMatches(rule, out, model, headers, identity) {
+			if rule.modelTarget != "" || !payloadRuleMatches(rule, out, model, headers, identity) {
 				continue
 			}
 			var params map[string]any

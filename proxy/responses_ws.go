@@ -369,6 +369,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	supportedModels := h.supportedModelIDs(c.Request.Context())
 	rememberDaybreakRequest(c, rawBody)
 	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+	rawBody, mappedModel, mappingApplied = h.applyPayloadModelOverride(c, rawBody, mappedModel, mappingApplied, supportedModels)
 	rawBody, _ = normalizePortableResponsesCompactionHistory(rawBody)
 	c.Set("raw_body", rawBody)
 	if mappedModel != "" {
