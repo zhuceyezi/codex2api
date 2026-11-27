@@ -908,6 +908,7 @@ func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, r
 			}
 		}
 	}
+	noteEffectiveReasoningEffort(ctx, extractReasoningEffort(requestBody))
 	// 账号自行打开的 Responses WebSocket。生图仍走下面的 HTTP。
 	// 握手失败由执行器返回上游状态或传输错误，这里不改回 HTTP。
 	if openAIResponsesRelayUsesUpstreamWebsocket(account, requestBody) {
@@ -1136,6 +1137,7 @@ func ExecuteOpenAIResponsesCompactRequest(ctx context.Context, account *auth.Acc
 	if err := ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(requestBody, "model").String()); err != nil {
 		return nil, err
 	}
+	noteEffectiveReasoningEffort(ctx, extractReasoningEffort(requestBody))
 	resp, err := doTracedUpstreamRequest(getPooledClient(account, proxyURL), req, account, proxyURL)
 	if err != nil {
 		if shouldRecyclePooledClient(err) {
@@ -1231,6 +1233,7 @@ func ExecuteCompactRequest(ctx context.Context, account *auth.Account, requestBo
 	if err := ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(requestBody, "model").String()); err != nil {
 		return nil, err
 	}
+	noteEffectiveReasoningEffort(ctx, extractReasoningEffort(requestBody))
 	resp, err := doTracedUpstreamRequest(client, req, account, proxyURL)
 	if err != nil {
 		if shouldRecyclePooledClient(err) {

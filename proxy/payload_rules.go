@@ -507,12 +507,13 @@ func payloadValueEquals(result gjson.Result, want any) bool {
 	return reflect.DeepEqual(result.Value(), want)
 }
 
-// applyPayloadModelOverride applies routing overrides before validation and account selection.
-func (h *Handler) applyPayloadModelOverride(c *gin.Context, body []byte, model string, mapped bool, supportedModels []string) ([]byte, string, bool) {
+// applyPayloadModelOverride applies routing overrides before account selection and returns the pre-override effort for usage logs.
+func (h *Handler) applyPayloadModelOverride(c *gin.Context, body []byte, model string, mapped bool, supportedModels []string) ([]byte, string, bool, string) {
+	requestedEffort := extractReasoningEffort(body)
 	rules := CurrentPayloadRules()
 	if rules == nil || len(rules.modelOverrides) == 0 || !modelIDInList(model, supportedModels) ||
 		gjson.GetBytes(body, "model").Type != gjson.String || !gjson.ValidBytes(body) {
-		return body, model, mapped
+		return body, model, mapped, requestedEffort
 	}
 	identity := h.payloadRuleIdentity(c)
 	var matched *PayloadRule
@@ -522,7 +523,7 @@ func (h *Handler) applyPayloadModelOverride(c *gin.Context, body []byte, model s
 		}
 	}
 	if matched == nil {
-		return body, model, mapped
+		return body, model, mapped, requestedEffort
 	}
 	var updated []byte
 	var err error
@@ -532,9 +533,9 @@ func (h *Handler) applyPayloadModelOverride(c *gin.Context, body []byte, model s
 		updated, err = sjson.SetBytes(body, "model", matched.modelTarget)
 	}
 	if err != nil {
-		return body, model, mapped
+		return body, model, mapped, requestedEffort
 	}
-	return updated, matched.modelTarget, mapped || model != matched.modelTarget
+	return updated, matched.modelTarget, mapped || model != matched.modelTarget, requestedEffort
 }
 
 // ApplyPayloadRulesToBody 按当前规则集改写请求体。model 为映射后的生效模型，
