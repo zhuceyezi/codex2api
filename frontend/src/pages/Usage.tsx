@@ -7,7 +7,7 @@ import { mediaBillingUnit, type MediaBillingUnit } from '../lib/imageBilling'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { createPortal } from 'react-dom'
-import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip as RechartsTooltip } from 'recharts'
+import { CartesianGrid, Cell, Dot, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip as RechartsTooltip, XAxis, YAxis } from 'recharts'
 import { api } from '../api'
 import { getTimeRangeISO, type TimeRangeKey } from '../lib/timeRange'
 import PageHeader from '../components/PageHeader'
@@ -45,7 +45,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { Activity, Box, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, DatabaseZap, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, RotateCcw, PlugZap, FlaskConical, GripVertical, Cloud, Upload, Wrench } from 'lucide-react'
+import { Activity, Box, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, DatabaseZap, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, RotateCcw, PlugZap, FlaskConical, GripVertical, Cloud, Upload, Wrench, TrendingUp } from 'lucide-react'
 
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
@@ -646,6 +646,84 @@ function quotaPlanLabel(t: ReturnType<typeof useTranslation>['t'], quota: UsageQ
     return [plan, t('usage.localCodexReport'), quota.pool_id?.slice(0, 8)].filter(Boolean).join(' · ')
   }
   return [plan, t('usage.modelQuotaGateway')].join(' · ')
+}
+
+function QuotaRateTrendPanel({ plans }: { plans: UsageQuotaPlan[] }) {
+  const { t, i18n } = useTranslation()
+  const [selectedPlan, setSelectedPlan] = useState('')
+  const plan = plans.find((item) => item.plan === selectedPlan) ?? plans.find((item) => item.daily_rates?.length) ?? plans[0]
+  const rates = plan.daily_rates ?? []
+  const latest = rates[rates.length - 1]
+  const previous = rates[rates.length - 2]
+  const pointsByDay = new Map(rates.map((point) => [point.date, point]))
+  const chartData = []
+  if (latest) {
+    const day = new Date(rates[0].date)
+    const lastDay = new Date(latest.date)
+    while (day <= lastDay) {
+      const date = day.toISOString().slice(0, 10)
+      chartData.push(pointsByDay.get(date) ?? { date, usd_per_percent: null, samples: 0 })
+      day.setUTCDate(day.getUTCDate() + 1)
+    }
+  }
+  const money = new Intl.NumberFormat(i18n.language, { style: 'currency', currency: 'USD', maximumSignificantDigits: 5 })
+  const change = new Intl.NumberFormat(i18n.language, { style: 'percent', signDisplay: 'exceptZero', maximumFractionDigits: 2 })
+  const shortDate = new Intl.DateTimeFormat(i18n.language, { month: 'numeric', day: 'numeric', timeZone: 'UTC' })
+  const title = t('usage.quotaRateTrendTitle')
+
+  return (
+    <PanelShell className="col-span-full">
+      <PanelHeader
+        accent="blue"
+        icon={<TrendingUp />}
+        title={title}
+        description={t('usage.quotaRateTrendDesc')}
+        trailing={plans.length > 1 ? (
+          <Select compact className="w-36"
+            aria-label={t('usage.modelQuotaPlan')}
+            value={plan.plan}
+            onValueChange={setSelectedPlan}
+            options={plans.map((item) => ({ label: quotaPlanLabel(t, item), value: item.plan }))}
+          />
+        ) : <strong className="text-sm">{quotaPlanLabel(t, plan)}</strong>}
+      />
+      <div className="min-h-[18rem] sm:min-h-[17rem]">
+        {latest ? <>
+          <div className="mb-3 flex min-h-[3.25rem] flex-wrap content-start items-baseline gap-x-4 gap-y-1 text-xs text-muted-foreground sm:min-h-9">
+            <strong className="text-xl tabular-nums text-foreground">{money.format(latest.usd_per_percent)}</strong>
+            <span>{t('usage.quotaRateTrendLatest', { date: latest.date })} · {t('usage.modelQuotaSamples', { count: latest.samples })}</span>
+            {previous && <span>{t('usage.quotaRateTrendChange', {
+              date: previous.date,
+              change: change.format(latest.usd_per_percent / previous.usd_per_percent - 1),
+            })}</span>}
+          </div>
+          <ResponsiveContainer width="100%" height={200}>
+            <LineChart data={chartData} title={title} margin={{ top: 8, right: 18, bottom: 0, left: 0 }}>
+              <CartesianGrid vertical={false} stroke="var(--color-border)" strokeDasharray="3 3" />
+              <XAxis dataKey="date" tickFormatter={(date) => shortDate.format(new Date(date))}
+                tick={{ fill: 'var(--color-muted-foreground)', fontSize: 11 }} tickLine={false} axisLine={false}
+                minTickGap={12} padding={{ left: 12, right: 12 }} />
+              <YAxis width={70} tickFormatter={money.format}
+                tick={{ fill: 'var(--color-muted-foreground)', fontSize: 11 }} tickLine={false} axisLine={false}
+                domain={[(min: number) => min * 0.95, (max: number) => max * 1.05]} />
+              <RechartsTooltip
+                labelFormatter={(date, rows) => `${date} · ${t('usage.modelQuotaSamples', { count: rows[0]?.payload.samples ?? 0 })}`}
+                formatter={(value) => [money.format(Number(value)), t('usage.quotaRateTrendUnit')]}
+                contentStyle={{ backgroundColor: 'var(--color-card)', border: '1px solid var(--color-border)', borderRadius: 12, fontSize: 12 }}
+                itemStyle={{ color: 'var(--color-foreground)' }}
+              />
+              <Line type="linear" dataKey="usd_per_percent" stroke="var(--color-primary)" strokeWidth={2}
+                dot={({ cx, cy, payload }) => (
+                  <Dot cx={cx} cy={cy} r={3.5} className="recharts-line-dot" stroke="var(--color-primary)" strokeWidth={1.5}
+                    fill={payload.samples < 3 ? 'var(--color-card)' : 'var(--color-primary)'} />
+                )} isAnimationActive={false} />
+            </LineChart>
+          </ResponsiveContainer>
+          <p className="text-xs text-muted-foreground">{t('usage.quotaRateTrendSparse')}</p>
+        </> : <EmptyPanel accent="blue" icon={<TrendingUp />} text={t('usage.quotaRateTrendEmpty')} />}
+      </div>
+    </PanelShell>
+  )
 }
 
 function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
@@ -1870,6 +1948,14 @@ export default function Usage() {
   )
   const [showAnalysis, setShowAnalysis] = useState(getInitialAnalysisVisibility)
   const [channel, setChannel] = useUsageChannel()
+  const loadModelOverview = useCallback(async () => {
+    const stats = await api.getUsageStats({ channel: channel || undefined })
+    return { channel, stats }
+  }, [channel])
+  const { data: modelOverview, reloadSilently: refreshModelOverview } = useDataLoader<{
+    channel: typeof channel
+    stats: UsageStats
+  } | null>({ initialData: null, load: loadModelOverview, enabled: showAnalysis })
 
   // 搜索防抖：输入停止 400ms 后触发查询
   const handleSearchChange = useCallback((value: string) => {
@@ -2075,7 +2161,7 @@ export default function Usage() {
   }, [])
 
   useAutoRefresh(async () => {
-    await Promise.all([reloadSilently(), loadLogs(true), loadErrorSummary()])
+    await Promise.all([reloadSilently(), loadLogs(true), loadErrorSummary(), showAnalysis && refreshModelOverview()])
   }, 15_000, !loading && !logsLoading, { topics: ['usage', 'settings'] })
 
   useAutoRefresh(() => loadLogs(true), 60_000, !loading && !logsLoading, {
@@ -2100,6 +2186,8 @@ export default function Usage() {
   }, [showAnalysis])
 
   const { stats, settings } = data
+  const currentModelOverview = modelOverview?.channel === channel ? modelOverview.stats : undefined
+  const gatewayQuotaPlans = currentModelOverview?.quota_plans?.filter((plan) => plan.source !== 'codex-local') ?? []
   const quotaPlans = stats?.quota_plans ?? []
   const quotaRates = new Map(quotaPlans.filter((item) => item.source !== 'codex-local')
     .map(({ plan, usd_per_percent }) => [plan, usd_per_percent]))
@@ -2146,9 +2234,8 @@ export default function Usage() {
   const rangeCompletionTokens = stats?.today_completion_tokens ?? 0
   const rangeAccountBilled = stats?.today_account_billed ?? 0
   const rangeUserBilled = stats?.today_user_billed ?? 0
-  const modelStats = stats?.model_stats ?? []
-  // 统计现在跟随模型/账号等筛选,选中某个模型后 model_stats 只剩它自己;
-  // 下拉选项按渠道累积本会话见过的模型,避免筛选一次就把其它模型从下拉里挤掉。
+  const modelStats = currentModelOverview?.model_stats ?? stats?.model_stats ?? []
+  // 下拉选项按渠道累积本会话见过的模型，保留曾出现在请求记录里的模型。
   const seenModelsRef = useRef<Record<string, string[]>>({})
   const seenModels = useMemo(() => {
     const bucket = seenModelsRef.current[channel] ?? []
@@ -2283,7 +2370,7 @@ export default function Usage() {
         <PageHeader
           title={t('usage.title')}
           description={t('usage.description')}
-          onRefresh={() => { void reload(); void loadLogs(); void loadErrorSummary(); void loadAPIKeys() }}
+          onRefresh={() => { void reload(); void loadLogs(); void loadErrorSummary(); void loadAPIKeys(); if (showAnalysis) void refreshModelOverview() }}
           titleAdornment={<ChannelFilter value={channel} onChange={setChannel} />}
           actions={
             <>
@@ -2421,17 +2508,18 @@ export default function Usage() {
             </CardContent>
           </Card>
         </div>
+        </div>
+        </div>
 
         {showAnalysis && (
           <section className="usage-insights" aria-label={t('usage.usageAnalysis')}>
-            <ModelStatsPanel stats={modelStats} quotaPlans={stats?.quota_plans} showFullUsageNumbers={showFullUsageNumbers} />
+            {gatewayQuotaPlans.length > 0 && <QuotaRateTrendPanel plans={gatewayQuotaPlans} />}
+            <ModelStatsPanel stats={currentModelOverview?.model_stats ?? []} quotaPlans={currentModelOverview?.quota_plans} showFullUsageNumbers={showFullUsageNumbers} />
             <FeatureStatsPanel stats={featureStats} totalRequests={rangeRequests} showFullUsageNumbers={showFullUsageNumbers} />
             <EndpointStatsPanel stats={endpointStats} totalRequests={rangeRequests} showFullUsageNumbers={showFullUsageNumbers} />
             <APIKeyStatsPanel stats={apiKeyStats} totalRequests={rangeRequests} showFullUsageNumbers={showFullUsageNumbers} />
           </section>
         )}
-        </div>
-        </div>
 
         {/* Keep the request controls scrollable even when filtering leaves no rows. */}
         <Card className="min-h-dvh">

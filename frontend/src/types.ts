@@ -3559,7 +3559,14 @@ export interface UsageQuotaPlan {
   plan: string
   samples: number
   usd_per_percent?: number
+  daily_rates?: UsageQuotaDailyRate[]
   models: UsageModelStat[]
+}
+
+export interface UsageQuotaDailyRate {
+  date: string
+  usd_per_percent: number
+  samples: number
 }
 
 export interface UsageModelStat {

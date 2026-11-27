@@ -19,6 +19,8 @@ const (
 	quotaMaxIdleGap      = 5 * time.Minute
 )
 
+var quotaHistoryLocation = time.FixedZone("UTC+8", 8*60*60)
+
 type AdaptiveQuotaStatus struct {
 	projectionAt    time.Time
 	Phase           string    `json:"phase"`
@@ -30,20 +32,27 @@ type AdaptiveQuotaStatus struct {
 }
 
 type UsageQuotaPlan struct {
-	UnattributedQuotaPercent float64              `json:"unattributed_quota_percent,omitempty"`
-	CycleStart               *time.Time           `json:"cycle_start,omitempty"`
-	CycleEnd                 *time.Time           `json:"cycle_end,omitempty"`
-	Adaptive                 *AdaptiveQuotaStatus `json:"adaptive,omitempty"`
-	Source                   string               `json:"source,omitempty"`
-	PoolID                   string               `json:"pool_id,omitempty"`
-	RateBasis                string               `json:"rate_basis,omitempty"`
-	ObservedUsedPercent      *float64             `json:"observed_used_percent,omitempty"`
-	ObservedAt               *time.Time           `json:"observed_at,omitempty"`
-	ObservedResetsAt         *time.Time           `json:"observed_resets_at,omitempty"`
-	Plan                     string               `json:"plan"`
-	Samples                  int                  `json:"samples"`
-	USDPerPercent            float64              `json:"usd_per_percent,omitempty"`
-	Models                   []UsageModelStat     `json:"models"`
+	UnattributedQuotaPercent float64               `json:"unattributed_quota_percent,omitempty"`
+	CycleStart               *time.Time            `json:"cycle_start,omitempty"`
+	CycleEnd                 *time.Time            `json:"cycle_end,omitempty"`
+	Adaptive                 *AdaptiveQuotaStatus  `json:"adaptive,omitempty"`
+	Source                   string                `json:"source,omitempty"`
+	PoolID                   string                `json:"pool_id,omitempty"`
+	RateBasis                string                `json:"rate_basis,omitempty"`
+	ObservedUsedPercent      *float64              `json:"observed_used_percent,omitempty"`
+	ObservedAt               *time.Time            `json:"observed_at,omitempty"`
+	ObservedResetsAt         *time.Time            `json:"observed_resets_at,omitempty"`
+	Plan                     string                `json:"plan"`
+	Samples                  int                   `json:"samples"`
+	USDPerPercent            float64               `json:"usd_per_percent,omitempty"`
+	DailyRates               []UsageQuotaDailyRate `json:"daily_rates,omitempty"`
+	Models                   []UsageModelStat      `json:"models"`
+}
+
+type UsageQuotaDailyRate struct {
+	Date          string  `json:"date"`
+	USDPerPercent float64 `json:"usd_per_percent"`
+	Samples       int     `json:"samples"`
 }
 
 type quotaCalibrationCache struct {
@@ -263,14 +272,17 @@ func quotaIdleGapConfirmed(checkpoints []quotaObservation, used float64, last, r
 }
 
 func fitQuotaPlan(plan string, samples []quotaSample) UsageQuotaPlan {
-	result := UsageQuotaPlan{Plan: plan, Samples: len(samples), Models: []UsageModelStat{}}
-	if len(samples) < quotaMinimumSamples {
-		return result
+	rate, _ := fitQuotaRate(samples, quotaMinimumSamples)
+	return UsageQuotaPlan{Plan: plan, Samples: len(samples), USDPerPercent: rate, Models: []UsageModelStat{}}
+}
+
+func fitQuotaRate(samples []quotaSample, minimumSamples int) (rate float64, used int) {
+	if len(samples) < minimumSamples {
+		return 0, 0
 	}
 	sort.Slice(samples, func(i, j int) bool { return samples[i].dollarsPerPoint < samples[j].dollarsPerPoint })
 	median := samples[len(samples)/2].dollarsPerPoint
 	var dollars, weights float64
-	var used int
 	for _, sample := range samples {
 		if sample.dollarsPerPoint < median*0.5 || sample.dollarsPerPoint > median*2 {
 			continue
@@ -281,10 +293,10 @@ func fitQuotaPlan(plan string, samples []quotaSample) UsageQuotaPlan {
 		weights += weight
 		used++
 	}
-	if used >= quotaMinimumSamples {
-		result.USDPerPercent = dollars / weights
+	if used >= minimumSamples {
+		return dollars / weights, used
 	}
-	return result
+	return 0, used
 }
 
 func (db *DB) codexQuotaCalibrations(ctx context.Context, now time.Time) (map[string]UsageQuotaPlan, error) {
@@ -301,7 +313,10 @@ func (db *DB) codexQuotaCalibrations(ctx context.Context, now time.Time) (map[st
 		return nil, err
 	}
 	samples := make(map[string][]quotaSample)
+	dailySamples := make(map[string]map[string][]quotaSample)
+	firstDay := now.In(quotaHistoryLocation).AddDate(0, 0, 1-quotaCalibrationDays).Format(time.DateOnly)
 	anchorIndex := 0
+
 	for index := 1; index < len(observations); index++ {
 		item, anchor := observations[index], observations[anchorIndex]
 		if !sameQuotaCycle(observations[index-1], item) || item.at-anchor.at > int64(quotaMaxSampleSpan/time.Second) {
@@ -317,7 +332,15 @@ func (db *DB) codexQuotaCalibrations(ctx context.Context, now time.Time) (map[st
 			return nil, err
 		}
 		if cost > 0 && !math.IsInf(cost, 0) && !math.IsNaN(cost) && item.used < 100 {
-			samples[item.plan] = append(samples[item.plan], quotaSample{dollarsPerPoint: cost / delta, points: delta})
+			sample := quotaSample{dollarsPerPoint: cost / delta, points: delta}
+			samples[item.plan] = append(samples[item.plan], sample)
+			day := time.Unix(item.at, 0).In(quotaHistoryLocation).Format(time.DateOnly)
+			if day >= firstDay {
+				if dailySamples[item.plan] == nil {
+					dailySamples[item.plan] = make(map[string][]quotaSample)
+				}
+				dailySamples[item.plan][day] = append(dailySamples[item.plan][day], sample)
+			}
 		}
 		anchorIndex = index
 	}
@@ -329,6 +352,12 @@ func (db *DB) codexQuotaCalibrations(ctx context.Context, now time.Time) (map[st
 	}
 	for plan, planSamples := range samples {
 		estimate := fitQuotaPlan(plan, planSamples)
+		for day, daySamples := range dailySamples[plan] {
+			if dayRate, used := fitQuotaRate(daySamples, 1); dayRate > 0 {
+				estimate.DailyRates = append(estimate.DailyRates, UsageQuotaDailyRate{Date: day, USDPerPercent: dayRate, Samples: used})
+			}
+		}
+		sort.Slice(estimate.DailyRates, func(i, j int) bool { return estimate.DailyRates[i].Date < estimate.DailyRates[j].Date })
 		if plan == sharedPlan {
 			// The same rate drives aggregated percentages and individual requests.
 			estimate.USDPerPercent /= multiplier
