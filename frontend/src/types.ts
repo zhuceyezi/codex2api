@@ -3539,6 +3539,23 @@ export interface UsageStats {
 }
 
 export interface UsageQuotaPlan {
+  unattributed_quota_percent?: number
+  cycle_start?: ISODateString
+  cycle_end?: ISODateString
+  adaptive?: {
+    phase: 'baseline' | 'cycle' | 'provisional' | 'confirmed'
+    usd_per_percent: number
+    observed_percent: number
+    observed_at: ISODateString
+    resets_at: ISODateString
+    estimated_used_percent?: number
+  }
+  source?: 'codex-local'
+  pool_id?: string
+  rate_basis?: 'standard-reference'
+  observed_used_percent?: number | null
+  observed_at?: ISODateString
+  observed_resets_at?: ISODateString
   plan: string
   samples: number
   usd_per_percent?: number
@@ -3665,7 +3682,43 @@ export interface APIKeyAccountStatsResponse {
 
 export type UserBillingMode = 'token' | 'per_image' | 'per_video' | 'per_second'
 
+export type LocalCodexSpeed = 'standard' | 'fast' | 'ultrafast'
+
+export interface LocalCodexRequestMetadata {
+  session_id?: string
+  thread_id?: string
+  turn_id?: string
+  request_id?: string
+  response_id?: string
+  client?: 'cli' | 'desktop' | 'ide' | 'exec'
+  reasoning_effort?: string
+  effective_reasoning_effort?: string
+  speed?: LocalCodexSpeed
+  requested_speed?: LocalCodexSpeed
+  duration_ms?: number
+  first_token_ms?: number
+  context_window_tokens?: number
+  is_subagent?: boolean
+  stream?: boolean
+  via_websocket?: boolean
+  attempt_number?: number
+  sampling_kind?: 'sampling' | 'foreground_compaction' | 'background_compaction'
+}
+
 export interface UsageLog {
+  quota_usd_per_percent?: number
+  has_conversation?: boolean
+  local_quota_reference?: { pool_id: string; plan?: string; usd: number }
+  local_request_metadata?: LocalCodexRequestMetadata
+  local_api_reference?: Pick<UsageLog, 'input_cost' | 'output_cost' | 'cache_read_cost' |
+    'input_price_per_mtoken' | 'output_price_per_mtoken' | 'cache_read_price_per_mtoken' |
+    'long_context' | 'long_context_threshold'> & {
+      usd: number
+      speed: LocalCodexSpeed
+      cache_write_surcharge_excluded?: boolean
+    }
+  /** Directly reported cache creation; no TTL breakdown is available. */
+  cache_write_input_tokens?: number
   quota_plan?: string
   progress_available?: boolean
   usage_estimated?: boolean
@@ -3723,6 +3776,7 @@ export interface UsageLog {
   inbound_endpoint: string
   upstream_endpoint: string
   stream: boolean
+  tool_call?: boolean
   compact: boolean
   has_compaction_history: boolean
   ultra?: boolean

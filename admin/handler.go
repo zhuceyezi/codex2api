@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1148,6 +1149,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	r.GET("/p/backgrounds/:filename", h.GetBackgroundAssetFile)
 	r.HEAD("/p/backgrounds/:filename", h.GetBackgroundAssetFile)
 	r.GET("/api/branding", h.GetBranding)
+	h.registerLocalUsage(r)
 	keyUsage := r.Group("/api/key-usage")
 	keyUsage.GET("/summary", h.GetPublicAPIKeyUsageSummary)
 	keyUsage.GET("/me", h.GetPublicAPIKeyUsageSummary)
@@ -8472,13 +8474,30 @@ func parseUsageLogsFilter(c *gin.Context, startTime, endTime time.Time) (databas
 		PageSize:          20,
 		Email:             strings.TrimSpace(c.Query("email")),
 		Model:             strings.TrimSpace(c.Query("model")),
-		Endpoint:          strings.TrimSpace(c.Query("endpoint")),
-		APIKeyID:          apiKeyID,
-		AccountID:         accountID,
-		ErrorKind:         strings.TrimSpace(c.Query("error_kind")),
-		Query:             strings.TrimSpace(c.Query("q")),
-		Channel:           parseUsageChannel(c),
+
+		APIKeyID:  apiKeyID,
+		AccountID: accountID,
+
+		Query:   strings.TrimSpace(c.Query("q")),
+		Channel: parseUsageChannel(c),
 	}
+
+	filter.Endpoints = usageFilterValues(c, "endpoint")
+	if len(filter.Endpoints) == 1 {
+		filter.Endpoint, filter.Endpoints = filter.Endpoints[0], nil
+	}
+	filter.ErrorKinds = usageFilterValues(c, "error_kind")
+	if len(filter.ErrorKinds) == 1 {
+		filter.ErrorKind, filter.ErrorKinds = filter.ErrorKinds[0], nil
+	}
+	filter.Types = usageFilterValues(c, "type")
+	for _, kind := range filter.Types {
+		if !database.ValidUsageType(kind) {
+			writeError(c, http.StatusBadRequest, "invalid usage type")
+			return database.UsageLogFilter{}, false
+		}
+	}
+	filter.NoMatches = c.Query("no_matches") == "true"
 
 	if pageStr := c.Query("page"); pageStr != "" {
 		if page, err := strconv.Atoi(pageStr); err == nil && page > 0 {
@@ -8549,6 +8568,17 @@ func parseUsageLogsFilter(c *gin.Context, startTime, endTime time.Time) (databas
 	return filter, true
 }
 
+func usageFilterValues(c *gin.Context, key string) []string {
+	var values []string
+	for _, value := range c.QueryArray(key) {
+		if value = strings.TrimSpace(value); value != "" {
+			values = append(values, value)
+		}
+	}
+	slices.Sort(values)
+	return slices.Compact(values)
+}
+
 // GetOpsErrorSummary 获取运维错误日志概览
 func (h *Handler) GetOpsErrorSummary(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
@@ -8588,6 +8618,7 @@ func (h *Handler) GetUsageLogsErrorSummary(c *gin.Context) {
 	if !ok {
 		return
 	}
+	filter.ExcludeToolCalls = c.Query("include_tool_calls") != "true" && !slices.Contains(filter.Types, database.UsageTypeToolCall)
 	result, err := h.db.GetUsageErrorSummary(ctx, filter)
 	if err != nil {
 		writeInternalError(c, err)
@@ -8619,6 +8650,7 @@ func (h *Handler) GetUsageLogs(c *gin.Context) {
 				return
 			}
 
+			filter.ExcludeToolCalls = c.Query("include_tool_calls") != "true" && !slices.Contains(filter.Types, database.UsageTypeToolCall)
 			pending := h.db.PendingUsageLogs(filter)
 			result, err := h.db.ListUsageLogsByTimeRangePaged(ctx, filter)
 			if err != nil {

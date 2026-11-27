@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import type { ReactNode } from 'react'
 import { api } from '../api'
 import Modal from './Modal'
 import { Button } from '@/components/ui/button'
@@ -69,6 +70,10 @@ function PayloadSection({ title, value }: { title: string; value: string }) {
     <pre className="max-h-[40vh] overflow-y-auto whitespace-pre-wrap break-words rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed [overflow-wrap:anywhere]">{value || '没有正文'}</pre>
   </section>
 }
+export function ConversationTrigger({ children, onClick, label }: { children: ReactNode; onClick: () => void; label?: string }) {
+  return <Button variant="ghost" size="sm" className="h-8 gap-1 whitespace-nowrap px-2 text-xs" onClick={onClick} aria-label={label}><MessageSquareText aria-hidden="true" className="size-3.5" />{children}</Button>
+}
+
 export function ConversationDetails({ logId }: { logId: number }) {
   const [open, setOpen] = useState(false); const [data, setData] = useState<Conversation | null>(null)
   const [error, setError] = useState(''); const [loading, setLoading] = useState(false); const [raw, setRaw] = useState(false)
@@ -80,7 +85,7 @@ export function ConversationDetails({ logId }: { logId: number }) {
     return () => { active = false }
   }, [open, logId])
   return <>
-    <Button variant="ghost" size="sm" className="h-8 gap-1 whitespace-nowrap px-2 text-xs" onClick={() => setOpen(true)} aria-label={`查看请求 ${logId} 的对话`}><MessageSquareText className="size-3.5" />查看对话</Button>
+    <ConversationTrigger onClick={() => setOpen(true)} label={`查看请求 ${logId} 的对话`}>查看对话</ConversationTrigger>
     <Modal show={open} title={`请求 #${logId} · 对话详情`} onClose={() => setOpen(false)} contentClassName="sm:max-w-4xl" bodyClassName="space-y-5">
       {loading && <p role="status">正在读取对话…</p>}{error && <p role="alert" className="rounded-lg bg-muted p-4 text-sm">{error}</p>}
       {data && <>

@@ -145,7 +145,7 @@ func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL str
 	header := account.GetUpstreamRequestIDHeader()
 	return func(resp *http.Response) {
 		if resp != nil {
-			resp.Body = observePendingResponse(ctx, resp.Body)
+			resp.Body = observePendingResponse(ctx, resp.Body, resp.Header.Get("Content-Type"))
 		}
 		if resp == nil || ws {
 			return

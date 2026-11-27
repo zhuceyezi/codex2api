@@ -807,7 +807,12 @@ func (s *kiroResponsesStream) fail(errorType, message string) []byte {
 }
 
 // ExecuteKiroResponsesRequest 经 Kiro 专用桥服务 /v1/responses 与 /v1/chat/completions。
-func ExecuteKiroResponsesRequest(ctx context.Context, account *auth.Account, body []byte, proxyOverride string, headers http.Header) (*http.Response, error) {
+func ExecuteKiroResponsesRequest(ctx context.Context, account *auth.Account, body []byte, proxyOverride string, headers http.Header) (response *http.Response, err error) {
+	defer func() {
+		if response != nil {
+			response.Body = observePendingResponse(ctx, response.Body, response.Header.Get("Content-Type"))
+		}
+	}()
 	if kiroResponsesHasCompactionTrigger(body) {
 		return executeKiroCompaction(ctx, account, body, proxyOverride, headers)
 	}

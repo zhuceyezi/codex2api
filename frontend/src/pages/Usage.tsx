@@ -1,7 +1,7 @@
 import AnimatedUsageLog from '../components/AnimatedUsageLog'
 import { mergePendingUsage, usageRowKeys } from '../lib/pendingUsage'
 import { useAutoRefresh } from '../hooks/useAutoRefresh'
-import { ConversationDetails, ConversationRetentionSettings } from '../components/ConversationDetails'
+import { ConversationDetails, ConversationRetentionSettings, ConversationTrigger } from '../components/ConversationDetails'
 import { ImageBillingCost } from '../components/image-studio/ImageBillingCost'
 import { mediaBillingUnit, type MediaBillingUnit } from '../lib/imageBilling'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -21,12 +21,13 @@ import ReasoningEffortBadge from '../components/ReasoningEffortBadge'
 import { TimingCell, TokensPerSecCell, UsageCacheBadges, UsageInputTokenCount } from '../components/UsageLogMetrics'
 import Modal from '../components/Modal'
 import ColumnSettingsMenu from '../components/ColumnSettingsMenu'
+import UsageFilterMultiSelect from '../components/UsageFilterMultiSelect'
 import StateShell from '../components/StateShell'
 import { useDataLoader } from '../hooks/useDataLoader'
 import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { useToast } from '../hooks/useToast'
 import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from '../hooks/usePersistedPageSize'
-import type { APIKeyRow, OpsErrorSummary, SystemSettings, UsageAPIKeyStat, UsageEndpointStat, UsageFeatureStats, UsageLog, UsageModelStat, UsageQuotaPlan, UsageStats, PromptFilterLog, PromptPolicyIncidentDetailResponse } from '../types'
+import type { APIKeyRow, LocalCodexRequestMetadata, LocalCodexSpeed, OpsErrorSummary, SystemSettings, UsageAPIKeyStat, UsageEndpointStat, UsageFeatureStats, UsageLog, UsageModelStat, UsageQuotaPlan, UsageStats, PromptFilterLog, PromptPolicyIncidentDetailResponse } from '../types'
 import { cn, formatCompactEmail } from '../lib/utils'
 import { formatUsageNumber as formatTokens } from '../lib/usageFormat'
 import { buildModelShareData, formatSharePercent, type ModelShareMetric } from '../lib/usageInsights'
@@ -44,7 +45,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { Activity, Box, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, DatabaseZap, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, RotateCcw, PlugZap, FlaskConical, GripVertical } from 'lucide-react'
+import { Activity, Box, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, DatabaseZap, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, RotateCcw, PlugZap, FlaskConical, GripVertical, Cloud, Upload, Wrench } from 'lucide-react'
 
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
@@ -61,6 +62,19 @@ function usageRequestedModelTitle(
   if (actual && actual !== log.model) parts.push(actual)
   parts.push(filterHint)
   return parts.join('\n')
+}
+
+function UsageModelLabel({ log, singleLine = false }: { log: UsageLog; singleLine?: boolean }) {
+  const requested = log.model || '-'
+  const effective = log.effective_model?.trim()
+  return (
+    <span className={cn("min-w-0 text-left", singleLine ? "truncate" : "break-all")}>
+      {requested}
+      {effective && effective !== requested && (
+        <span className="font-semibold text-primary"> → {effective}</span>
+      )}
+    </span>
+  )
 }
 
 // ===== 上游响应模型审计（移植自 sub2api）=====
@@ -187,10 +201,21 @@ function getStatusBadgeClassName(statusCode: number): string {
 
 type UsagePresetRangeKey = 'today' | TimeRangeKey
 const USAGE_TIME_RANGE_OPTIONS: UsagePresetRangeKey[] = ['today', '1h', '6h', '24h', '7d', '30d']
-type UsageTypeFilter = '' | 'stream' | 'sync' | 'compact' | 'history'
+const TOOL_CALL_USAGE_TYPE = 'tool-call'
+const DEFAULT_USAGE_TYPES = ['stream', 'sync', 'local-report', 'compact', 'history', TOOL_CALL_USAGE_TYPE] as const
+const USAGE_ENDPOINTS = ['/v1/chat/completions', '/v1/responses', '/v1/images/generations', '/v1/images/edits', '/v1/messages', 'codex-local'] as const
+const USAGE_ERROR_KINDS = ['rate_limited_model', 'client', 'server', 'unauthorized', 'transport', 'usage_limit', 'payment_required', 'cyber_policy', 'upstream_error', 'upstream_timeout'] as const
+const USAGE_TRANSPORTS = ['http', 'ws'] as const
+const USAGE_BINARY_OPTIONS = ['false', 'true'] as const
+
+function hasAllUsageOptions(values: readonly string[], options: readonly string[]) {
+  return options.every((option) => values.includes(option))
+}
+
+function usageBooleanFilter(values: readonly string[]) {
+  return values.length === 1 ? values[0] : undefined
+}
 type UsageStatusFilter = '' | '2xx' | 'error' | '4xx' | '5xx' | `${number}`
-type UsageRetryFilter = '' | 'false' | 'true'
-type UsageTransportFilter = '' | 'http' | 'ws'
 
 // 本页面局部的"自定义"区间标记。不污染全局 TimeRangeKey 类型 (Dashboard 等仍只识别预设档)。
 type UsageTimeRangeKey = UsagePresetRangeKey | 'custom'
@@ -400,25 +425,30 @@ function formatServiceTierLabel(t: ReturnType<typeof useTranslation>['t'], tier?
   if (!normalized) return '-'
   if (normalized === 'ultrafast') return 'Ultrafast'
   if (isFastTier(normalized)) return t('usage.billingTierFast')
-  if (normalized === 'default') return t('usage.billingTierStandard')
+  if (normalized === 'default' || normalized === 'standard') return t('usage.billingTierStandard')
   return normalized
 }
 
 function UsageCostCell({ log, usdPerPercent }: { log: UsageLog; usdPerPercent?: number }) {
   const { t, i18n } = useTranslation()
-  const accountCost = safeNumber(log.account_billed)
-  if (!usdPerPercent || usdPerPercent <= 0 || accountCost <= 0 ||
+  const local = isLocalCodexReport(log)
+  const quotaCost = safeNumber(local ? (log.quota_plan ? (log.account_billed || log.local_api_reference?.usd) : log.local_quota_reference?.usd) : log.account_billed)
+  if (quotaCost <= 0 ||
       log.status_code >= 400 || log.request_state === 'running') {
     return <UsagePrice log={log} />
   }
-  const percent = accountCost / usdPerPercent
-  const formatted = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 4 }).format(percent)
-  const quotaLabel = percent < 0.0001 ? '<0.0001%' : `≈${formatted}%`
+  const percent = usdPerPercent && usdPerPercent > 0 ? quotaCost / usdPerPercent : undefined
+  if (percent === undefined && (!local || log.quota_plan)) return <UsagePrice log={log} />
+  const quotaLabel = percent === undefined ? t('usage.localRequestQuotaPending')
+    : t('usage.requestQuotaUsed', {
+      percent: percent < 0.0001 ? '<0.0001%' : `≈${new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 4 }).format(percent)}%`,
+    })
   return (
     <div>
       <UsagePrice log={log} />
-      <div className="px-1.5 text-[11px] leading-tight tabular-nums text-muted-foreground whitespace-nowrap">
-        {t('usage.requestQuotaUsed', { percent: quotaLabel })}
+      <div className="px-1.5 text-[11px] leading-tight tabular-nums text-muted-foreground whitespace-nowrap"
+        title={local && !log.quota_plan ? t(percent === undefined ? 'usage.modelQuotaLocalCollecting' : 'usage.modelQuotaLocalNote') : undefined}>
+        {quotaLabel}
       </div>
     </div>
   )
@@ -426,6 +456,12 @@ function UsageCostCell({ log, usdPerPercent }: { log: UsageLog; usdPerPercent?: 
 
 function UsagePrice({ log }: { log: UsageLog }) {
   const { t } = useTranslation()
+  const local = isLocalCodexReport(log)
+  const reference = local ? log.local_api_reference : undefined
+  if (local && (!reference || safeNumber(reference.usd) <= 0)) {
+    return <span className="text-muted-foreground" title={t('usage.localAPIReferenceUnavailable')}>—</span>
+  }
+  const tokenPrice = reference ?? log
   if (log.request_state === 'running' && (!log.progress_available || mediaBillingUnit(log.effective_model || log.model))) return <span className="text-muted-foreground" title={t('usage.pendingMetrics')}>—</span>
   const mediaUnit = mediaBillingUnit(log.effective_model || log.model)
   const mode = log.user_billing_mode || ''
@@ -434,21 +470,21 @@ function UsagePrice({ log }: { log: UsageLog }) {
   const accountBilled = safeNumber(log.account_billed)
   const userBilled = safeNumber(log.user_billed)
   const totalCost = safeNumber(log.total_cost)
-  const displayCost = userBilled > 0 ? userBilled : accountBilled
-  const longContextThreshold = safeNumber(log.long_context_threshold)
-  const requestedTier = log.requested_service_tier || ''
+  const displayCost = reference?.usd ?? (userBilled > 0 ? userBilled : accountBilled)
+  const longContextThreshold = safeNumber(tokenPrice.long_context_threshold)
+  const requestedTier = local ? log.local_request_metadata?.requested_speed : log.requested_service_tier || ''
   // legacy 行（三字段拆分前）只有 service_tier 可用；新行 actual 为空表示上游未回传，
   // 不能回退到偏好请求意图的 legacy 列冒充“上游回传 Tier”。
-  const actualTier = log.actual_service_tier || (requestedTier ? '' : log.service_tier || '')
-  const billingTier = log.billing_service_tier || log.service_tier || ''
-  const hasCostContext = log.status_code < 400 && (
+  const actualTier = local ? log.local_request_metadata?.speed : log.actual_service_tier || (requestedTier ? '' : log.service_tier || '')
+  const billingTier = reference?.speed ?? (log.billing_service_tier || log.service_tier || '')
+  const hasCostContext = reference !== undefined || (log.status_code < 400 && (
     accountBilled > 0 ||
     userBilled > 0 ||
     totalCost > 0 ||
     log.input_tokens > 0 ||
     log.output_tokens > 0 ||
     log.cached_tokens > 0
-  )
+  ))
 
   if (!hasCostContext) {
     return <span className={`${usageTableMonoClass} text-muted-foreground/50`}>-</span>
@@ -470,8 +506,8 @@ function UsagePrice({ log }: { log: UsageLog }) {
       <TooltipContent side="right" sideOffset={8} className="w-96 max-w-none whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-slate-50 shadow-xl">
         <div className="space-y-1.5">
           <div className="mb-1 text-xs font-semibold text-slate-300">{t('usage.costDetails')}</div>
-          {log.input_cost > 0 && (
-            <CostTooltipRow label={t('usage.inputCost')} value={formatUSD(log.input_cost)} />
+          {tokenPrice.input_cost > 0 && (
+            <CostTooltipRow label={t('usage.inputCost')} value={formatUSD(tokenPrice.input_cost)} />
           )}
           {(log.image_input_tokens ?? 0) > 0 && (
             <CostTooltipRow label={t('usage.imageInputTokens')} value={formatTokens(log.image_input_tokens ?? 0, true)} />
@@ -488,11 +524,11 @@ function UsagePrice({ log }: { log: UsageLog }) {
           {(log.image_cache_read_cost ?? 0) > 0 && (
             <CostTooltipRow label={t('usage.imageCacheReadCost')} value={formatUSD(log.image_cache_read_cost ?? 0)} />
           )}
-          {log.output_cost > 0 && (
-            <CostTooltipRow label={t('usage.outputCost')} value={formatUSD(log.output_cost)} />
+          {tokenPrice.output_cost > 0 && (
+            <CostTooltipRow label={t('usage.outputCost')} value={formatUSD(tokenPrice.output_cost)} />
           )}
           {log.cached_tokens > 0 && (
-            <CostTooltipRow label={t('usage.cacheReadCost')} value={formatUSD(log.cache_read_cost)} />
+            <CostTooltipRow label={t('usage.cacheReadCost')} value={formatUSD(tokenPrice.cache_read_cost)} />
           )}
           {(log.cache_write_5m_tokens ?? 0) > 0 && (
             <CostTooltipRow label={t('usage.cacheWrite5mCost')} value={formatUSD(log.cache_write_5m_cost)} />
@@ -501,13 +537,13 @@ function UsagePrice({ log }: { log: UsageLog }) {
             <CostTooltipRow label={t('usage.cacheWrite1hCost')} value={formatUSD(log.cache_write_1h_cost)} />
           )}
           {log.input_tokens > 0 && (
-            <CostTooltipRow label={t('usage.inputUnitPrice')} value={formatTokenPricePerMillion(log.input_price_per_mtoken)} valueClassName="text-sky-300" />
+            <CostTooltipRow label={t('usage.inputUnitPrice')} value={formatTokenPricePerMillion(tokenPrice.input_price_per_mtoken)} valueClassName="text-sky-300" />
           )}
           {log.output_tokens > 0 && (
-            <CostTooltipRow label={t('usage.outputUnitPrice')} value={formatTokenPricePerMillion(log.output_price_per_mtoken)} valueClassName="text-violet-300" />
+            <CostTooltipRow label={t('usage.outputUnitPrice')} value={formatTokenPricePerMillion(tokenPrice.output_price_per_mtoken)} valueClassName="text-violet-300" />
           )}
-          {log.cached_tokens > 0 && log.cache_read_price_per_mtoken > 0 && (
-            <CostTooltipRow label={t('usage.cacheReadUnitPrice')} value={formatTokenPricePerMillion(log.cache_read_price_per_mtoken)} valueClassName="text-cyan-300" />
+          {log.cached_tokens > 0 && tokenPrice.cache_read_price_per_mtoken > 0 && (
+            <CostTooltipRow label={t('usage.cacheReadUnitPrice')} value={formatTokenPricePerMillion(tokenPrice.cache_read_price_per_mtoken)} valueClassName="text-cyan-300" />
           )}
           {(log.cache_write_5m_tokens ?? 0) > 0 && (log.cache_write_5m_price_per_mtoken ?? 0) > 0 && (
             <CostTooltipRow label={t('usage.cacheWrite5mUnitPrice')} value={formatTokenPricePerMillion(log.cache_write_5m_price_per_mtoken)} valueClassName="text-amber-300" />
@@ -530,7 +566,10 @@ function UsagePrice({ log }: { log: UsageLog }) {
             value={formatServiceTierLabel(t, billingTier)}
             valueClassName={isFastTier(billingTier) ? 'text-amber-300' : 'text-slate-200'}
           />
-          {log.long_context && longContextThreshold > 0 && (
+          {reference?.cache_write_surcharge_excluded && (
+            <div className="text-slate-300">{t('usage.localAPIReferenceCache')}</div>
+          )}
+          {tokenPrice.long_context && longContextThreshold > 0 && (
             <CostTooltipRow
               label={t('usage.billingContext')}
               value={t('usage.billingContextLong', {
@@ -597,8 +636,16 @@ const modelMetricLabels = {
   quota: 'usage.modelPieQuota',
 } as const
 
-function quotaPlanLabel(plan: string): string {
-  return plan.charAt(0).toUpperCase() + plan.slice(1)
+function quotaPlanKey(quota: UsageQuotaPlan): string {
+  return JSON.stringify([quota.source ?? '', quota.plan, quota.pool_id ?? ''])
+}
+
+function quotaPlanLabel(t: ReturnType<typeof useTranslation>['t'], quota: UsageQuotaPlan): string {
+  const plan = quota.plan.charAt(0).toUpperCase() + quota.plan.slice(1)
+  if (quota.source === 'codex-local') {
+    return [plan, t('usage.localCodexReport'), quota.pool_id?.slice(0, 8)].filter(Boolean).join(' · ')
+  }
+  return [plan, t('usage.modelQuotaGateway')].join(' · ')
 }
 
 function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
@@ -610,19 +657,35 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
   const [selectedMetric, setSelectedMetric] = useState<ModelShareMetric | null>(null)
   const [selectedPlan, setSelectedPlan] = useState('')
   const rankingRef = useRef<HTMLDivElement>(null)
-  const plan = quotaPlans.find((item) => item.plan === selectedPlan) ?? quotaPlans[0]
+  const plan = quotaPlans.find((item) => quotaPlanKey(item) === selectedPlan) ?? quotaPlans[0]
+  const cycleStart = plan?.cycle_start
+  const cycleEnd = plan?.cycle_end
+  const cycleModels = cycleStart && cycleEnd ? plan.models : undefined
   const hasAmount = stats.some((item) => safeNumber(item.user_billed) > 0)
   const fallbackMetric = hasAmount ? 'amount' : 'requests'
   const defaultMetric = plan ? 'quota' : fallbackMetric
   const metric = selectedMetric === 'quota' && !plan ? fallbackMetric : selectedMetric ?? defaultMetric
   const isQuota = metric === 'quota'
-  const { items, total } = buildModelShareData(isQuota ? plan?.models ?? [] : stats, metric, t('usage.modelStatsOther'))
+  const unattributed = isQuota ? safeNumber(plan?.unattributed_quota_percent) : 0
+  const { items, total } = buildModelShareData(
+    isQuota ? plan?.models ?? [] : stats, metric, t('usage.modelStatsOther'),
+    unattributed > 0 ? { label: t('usage.modelQuotaUnattributed'), value: unattributed } : undefined,
+  )
   const metricLabel = t(modelMetricLabels[metric])
-  const chartLabel = isQuota ? t('usage.modelQuotaWindow') : metricLabel
+  const localQuota = plan?.source === 'codex-local'
+  const adaptive = plan?.adaptive
+  const chartLabel = isQuota
+    ? t(cycleModels ? 'usage.modelQuotaCycleWindow' : localQuota ? 'usage.modelQuotaLocalWindow' : 'usage.modelQuotaWindow')
+    : metricLabel
   const percentFormat = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 2, style: 'percent' })
+  const quotaPercentFormat = new Intl.NumberFormat(i18n.language, {
+    style: 'percent',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })
   const formatMetricValue = (value: number) => {
     if (isQuota) {
-      return value > 0 && value < 0.01 ? '<0.01%' : `≈${percentFormat.format(value / 100)}`
+      return value > 0 && value < 0.01 ? '<0.01%' : `≈${quotaPercentFormat.format(value / 100)}`
     }
     return metric === 'amount' ? formatCostCardValue(value) : formatTokens(value, showFullUsageNumbers)
   }
@@ -638,7 +701,10 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
         accent="blue"
         icon={<BarChart3 />}
         title={t('usage.modelStatsTitle')}
-        description={t('usage.modelStatsDesc')}
+        description={isQuota && cycleStart && cycleEnd ? t('usage.modelQuotaCycleRange', {
+          start: formatBeijingTime(cycleStart),
+          end: formatBeijingTime(cycleEnd),
+        }) : t('usage.modelStatsDesc')}
         trailing={stats.length > 0 || plan ? (
           <div className="usage-metric-toggle" role="group" aria-label={t('usage.modelPieTitle')}>
             {metrics.map((value) => (
@@ -657,20 +723,49 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
           {quotaPlans.length > 1 ? (
             <Select compact className="min-w-28"
               aria-label={t('usage.modelQuotaPlan')}
-              value={plan.plan}
+              value={quotaPlanKey(plan)}
               onValueChange={setSelectedPlan}
-              options={quotaPlans.map(({ plan }) => ({ label: quotaPlanLabel(plan), value: plan }))}
+              options={quotaPlans.map((item) => ({ label: quotaPlanLabel(t, item), value: quotaPlanKey(item) }))}
             />
-          ) : <strong>{quotaPlanLabel(plan.plan)}</strong>}
-          {plan.usd_per_percent !== undefined && (
-            <span>{t('usage.modelQuotaRate', { amount: formatCostCardValue(plan.usd_per_percent) })}</span>
+          ) : <strong>{quotaPlanLabel(t, plan)}</strong>}
+          {adaptive ? (
+            <>
+              <span>{t('usage.modelQuotaAdaptiveRate', { amount: formatCostCardValue(adaptive.usd_per_percent) })}</span>
+              <span title={t('usage.modelQuotaObservedResetsAt', { time: formatBeijingTime(adaptive.resets_at) })}>
+                {t('usage.modelQuotaAdaptiveObserved', {
+                  percent: percentFormat.format(adaptive.observed_percent / 100),
+                  time: formatBeijingTime(adaptive.observed_at),
+                })}
+              </span>
+            </>
+          ) : (
+            <>
+              {plan.usd_per_percent !== undefined && (
+                <span>{t(localQuota ? 'usage.modelQuotaLocalRate' : 'usage.modelQuotaRate', { amount: formatCostCardValue(plan.usd_per_percent) })}</span>
+              )}
+              <span>{t('usage.modelQuotaSamples', { count: plan.samples })}</span>
+            </>
           )}
-          <span>{t('usage.modelQuotaSamples', { count: plan.samples })}</span>
+          {localQuota && (
+            <>
+              <span>{t('usage.modelQuotaLocalNote')}</span>
+              {typeof plan.observed_used_percent === 'number' && (
+                <span title={[
+                  plan.observed_at ? t('usage.modelQuotaObservedAt', { time: formatBeijingTime(plan.observed_at) }) : null,
+                  plan.observed_resets_at ? t('usage.modelQuotaObservedResetsAt', { time: formatBeijingTime(plan.observed_resets_at) }) : null,
+                ].filter(Boolean).join(' · ') || undefined}>
+                  {t('usage.modelQuotaObservedPercent', { percent: percentFormat.format(plan.observed_used_percent / 100) })}
+                </span>
+              )}
+            </>
+          )}
         </div>
       )}
       {items.length === 0 ? (
         <EmptyPanel accent="blue" icon={<BarChart3 />}
-          text={t(isQuota && !plan?.usd_per_percent ? 'usage.modelQuotaCollecting' : 'usage.noModelStats')}
+          text={t(isQuota && !plan?.usd_per_percent
+            ? localQuota ? 'usage.modelQuotaLocalCollecting' : 'usage.modelQuotaCollecting'
+            : 'usage.noModelStats')}
         />
       ) : (
         <>
@@ -693,7 +788,7 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
                   </ResponsiveContainer>
                 ) : <div className="usage-model-chart-empty" />}
                 <div className="usage-model-chart-center">
-                  <span className="usage-eyebrow">{t('usage.modelSubtotal')}</span>
+                  <span className="usage-eyebrow">{t(unattributed > 0 ? 'usage.modelQuotaReconciledTotal' : 'usage.modelSubtotal')}</span>
                   <strong>{chartValue}</strong>
                   <span>{chartLabel}</span>
                 </div>
@@ -709,7 +804,7 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
                   <div className="usage-model-row-main">
                     <div className="usage-model-name">
                       <span className="usage-model-dot" aria-hidden="true" style={{ background: modelPieColors[index % modelPieColors.length] }} />
-                      {!item.isOther && <ModelLogo model={item.model} size={20} className="shrink-0" />}
+                      {!item.isOther && item.key !== 'aggregate:unattributed' && <ModelLogo model={item.model} size={20} className="shrink-0" />}
                       <span title={item.model}>{item.model}</span>
                     </div>
                     <div className="usage-model-value">
@@ -717,11 +812,13 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
                       {!isQuota && <span>{formatSharePercent(item.share)}</span>}
                     </div>
                   </div>
-                  <div className="usage-row-meta">
-                    <span>{t('usage.modelStatsRequests')} <b>{formatTokens(item.requests, showFullUsageNumbers)}</b></span>
-                    <span>{t('usage.modelStatsTokens')} <b>{formatTokens(item.tokens, showFullUsageNumbers)}</b></span>
-                    {item.errors > 0 && <span className="text-amber-600 dark:text-amber-400">{t('usage.modelStatsErrors')} {formatTokens(item.errors, showFullUsageNumbers)}</span>}
-                  </div>
+                  {item.key !== 'aggregate:unattributed' && (
+                    <div className="usage-row-meta">
+                      <span>{t('usage.modelStatsRequests')} <b>{formatTokens(item.requests, showFullUsageNumbers)}</b></span>
+                      <span>{t('usage.modelStatsTokens')} <b title={formatTokens(item.tokens, true)}>{formatTokens(item.tokens, showFullUsageNumbers)}</b></span>
+                      {item.errors > 0 && <span className="text-amber-600 dark:text-amber-400">{t('usage.modelStatsErrors')} {formatTokens(item.errors, showFullUsageNumbers)}</span>}
+                    </div>
+                  )}
                   <div className="usage-share-track" aria-hidden="true">
                     <div style={{ width: `${item.share}%`, background: modelPieColors[index % modelPieColors.length] }} />
                   </div>
@@ -1321,6 +1418,7 @@ const usageTableHeadClass = 'text-[13px] font-semibold'
 const usageTableTextClass = 'text-[14px]'
 const usageTableMonoClass = 'font-mono text-[13px] tabular-nums'
 const usageTableBadgeClass = 'text-[13px]'
+const usageRequestTypeBadgeClass = 'shrink-0 gap-1 whitespace-nowrap text-[11px] font-semibold'
 
 // UsageTimeCell 时间列双色:日期弱化、时分秒突出,扫表时先看到时间;整串仍在 title。
 function UsageTimeCell({ value }: { value?: string | null }) {
@@ -1332,6 +1430,166 @@ function UsageTimeCell({ value }: { value?: string | null }) {
       <span className="text-[11px] text-muted-foreground/60">{m[1]}</span>
       <span className="ml-1.5 text-foreground/80">{m[2]}</span>
     </span>
+  )
+}
+
+const LOCAL_CODEX_USAGE_ENDPOINT = 'codex-local'
+
+function isLocalCodexReport(log: UsageLog): boolean {
+  return log.inbound_endpoint === LOCAL_CODEX_USAGE_ENDPOINT
+}
+
+function UsageCacheCell({ log, align = 'end' }: { log: UsageLog; align?: 'start' | 'end' }) {
+  const { t } = useTranslation()
+  const created = log.cache_write_input_tokens
+  if (!isLocalCodexReport(log) || typeof created !== 'number' || !Number.isFinite(created) || created <= 0) {
+    return <UsageCacheBadges log={log} align={align} />
+  }
+  return (
+    <div className={cn('flex flex-wrap items-center gap-1', align === 'start' ? 'justify-start' : 'justify-end')}>
+      {log.cached_tokens > 0 && <UsageCacheBadges log={log} align={align} />}
+      <Badge variant="outline" className="gap-1 whitespace-nowrap border-transparent bg-amber-500/12 text-[11px] font-semibold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+        <DatabaseZap aria-hidden="true" className="size-3" />
+        {t('usage.localCacheWriteInput', { tokens: formatTokens(created, true) })}
+      </Badge>
+    </div>
+  )
+}
+
+function UsageTiming({ log }: { log: UsageLog }) {
+  return <TimingCell log={localTimingLog(log)} knownOnly={isLocalCodexReport(log)} />
+}
+
+function UsageTokensPerSec({ log }: { log: UsageLog }) {
+  const timing = localTimingLog(log)
+  if (isLocalCodexReport(log) && (timing.first_token_ms <= 0 || timing.first_token_ms >= timing.duration_ms)) {
+    return <span className="text-muted-foreground">—</span>
+  }
+  return <TokensPerSecCell log={timing} />
+}
+
+function localTimingLog(log: UsageLog): UsageLog {
+  if (!isLocalCodexReport(log)) return log
+  return {
+    ...log,
+    duration_ms: log.local_request_metadata?.duration_ms ?? 0,
+    first_token_ms: log.local_request_metadata?.first_token_ms ?? 0,
+    tokens_per_second: undefined,
+  }
+}
+
+const localClientLabels = {
+  cli: 'usage.localClientCli', desktop: 'usage.localClientDesktop',
+  ide: 'usage.localClientIde', exec: 'usage.localClientExec',
+} as const
+
+const localSamplingLabels = {
+  sampling: 'usage.localSampling',
+  foreground_compaction: 'usage.localForegroundCompaction',
+  background_compaction: 'usage.localBackgroundCompaction',
+} as const
+
+function UsageConversation({ log }: { log: UsageLog }) {
+  return isLocalCodexReport(log) && !log.has_conversation
+    ? <LocalCodexRequestDetails metadata={log.local_request_metadata} />
+    : log.id > 0 && <ConversationDetails logId={log.id} />
+}
+
+function LocalCodexRequestDetails({ metadata }: { metadata?: LocalCodexRequestMetadata }) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+  if (!metadata) return null
+  const clientLabel = metadata.client && t(localClientLabels[metadata.client])
+  const metrics = [
+    metadata.is_subagent === true ? t('usage.localSubagent') : null,
+    metadata.context_window_tokens !== undefined ? t('usage.localContextWindow', { tokens: formatTokens(metadata.context_window_tokens, true) }) : null,
+    metadata.sampling_kind ? t(localSamplingLabels[metadata.sampling_kind]) : null,
+    metadata.attempt_number !== undefined ? t('usage.localAttempt', { count: metadata.attempt_number }) : null,
+  ].filter(Boolean)
+  const identifiers = ([
+    ['usage.localSessionId', metadata.session_id],
+    ['usage.localThreadId', metadata.thread_id],
+    ['usage.localTurnId', metadata.turn_id],
+    ['usage.localRequestId', metadata.request_id],
+    ['usage.localResponseId', metadata.response_id],
+  ] as const).filter(([, value]) => Boolean(value))
+  const context = [clientLabel, ...metrics].filter(Boolean).join(' · ')
+  if (identifiers.length === 0) return context ? <span className="text-[11px] text-muted-foreground">{context}</span> : null
+  const heading = metadata.session_id
+    ? t('usage.localSessionShort', { id: metadata.session_id.slice(0, 8) })
+    : t('usage.localIdentifiers')
+  return (
+    <>
+      <ConversationTrigger onClick={() => setOpen(true)}>{t('usage.localViewSession')}</ConversationTrigger>
+      <Modal show={open} title={heading} onClose={() => setOpen(false)} bodyClassName="space-y-4">
+        {context && <p className="text-sm text-muted-foreground">{context}</p>}
+          <dl className="grid min-w-0 gap-3 text-sm">
+            {identifiers.map(([label, value]) => (
+              <div key={label}>
+                <dt className="text-muted-foreground">{t(label)}</dt>
+                <dd className="font-mono select-all break-all text-foreground">{value}</dd>
+              </div>
+            ))}
+          </dl>
+      </Modal>
+    </>
+  )
+}
+
+function LocalCodexTypeBadges({ metadata }: { metadata?: LocalCodexRequestMetadata }) {
+  const { t } = useTranslation()
+  if (!metadata) return null
+  const speedLabel = (speed: LocalCodexSpeed) => speed === 'ultrafast'
+    ? 'Ultrafast'
+    : t(speed === 'fast' ? 'usage.billingTierFast' : 'usage.billingTierStandard')
+  return (
+    <>
+      {typeof metadata.stream === 'boolean' && <StreamBadge stream={metadata.stream} />}
+      {typeof metadata.via_websocket === 'boolean' && (
+        <Badge variant="outline" className={usageTableBadgeClass}>{metadata.via_websocket ? 'WebSocket' : 'HTTP'}</Badge>
+      )}
+      {metadata.speed && (
+        <Badge variant="outline" className={usageTableBadgeClass}>{speedLabel(metadata.speed)}</Badge>
+      )}
+      {metadata.requested_speed && metadata.requested_speed !== metadata.speed && (
+        <Badge variant="outline" className={usageTableBadgeClass}>
+          {t('usage.localRequestedSpeed', { speed: speedLabel(metadata.requested_speed) })}
+        </Badge>
+      )}
+    </>
+  )
+}
+
+function UsageReasoningEffort({ log }: { log: UsageLog }) {
+  const { t } = useTranslation()
+  if (!isLocalCodexReport(log)) return <ReasoningEffortBadge effort={log.reasoning_effort} effectiveEffort={log.effective_reasoning_effort} />
+  const requested = log.local_request_metadata?.reasoning_effort?.trim()
+  const effective = log.local_request_metadata?.effective_reasoning_effort?.trim()
+  if (!requested && !effective) return null
+  return (
+    <ReasoningEffortBadge
+      effort={requested}
+      effectiveEffort={effective}
+      label={requested ? undefined : effective}
+      title={requested && !effective
+        ? t('usage.localRequestedEffort', { effort: requested })
+        : requested && effective !== requested
+          ? t('usage.localEffortChanged', { requested, effective })
+          : t('usage.localEffectiveEffort', { effort: effective })}
+    />
+  )
+}
+
+function LocalCodexReportBadge() {
+  const { t } = useTranslation()
+  return (
+    <Badge
+      variant="outline"
+      className={cn(usageRequestTypeBadgeClass, 'border-teal-300 bg-teal-50 text-teal-800 dark:border-teal-700 dark:bg-teal-950 dark:text-teal-200')}
+    >
+      <Upload aria-hidden="true" className="size-3" />
+      {t('usage.localCodexReport')}
+    </Badge>
   )
 }
 
@@ -1348,22 +1606,46 @@ function UsageEndpointText({ value }: { value: string }) {
 }
 
 function StreamBadge({ stream }: { stream: boolean }) {
+  const { t } = useTranslation()
   return (
     <Badge
       variant="outline"
       className={cn(
-        usageTableBadgeClass,
-        'border-transparent',
+        usageRequestTypeBadgeClass,
         stream
-          ? 'bg-indigo-500/12 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-400'
+          ? 'border-indigo-300 bg-indigo-50 text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950 dark:text-indigo-200'
           // 非流式是少数派,给琥珀色让它在一列 stream 里能被一眼挑出来
-          : 'bg-amber-500/12 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300',
+          : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200',
       )}
     >
-      {stream ? 'stream' : 'sync'}
+      {stream && <Cloud aria-hidden="true" className="size-3" />}
+      {t(stream ? 'usage.streamCall' : 'usage.nonStreamCall')}
     </Badge>
   )
 }
+function UsageRequestTypeBadges({ log }: { log: UsageLog }) {
+  const { t } = useTranslation()
+  return (
+    <>
+      {isLocalCodexReport(log) ? (
+        <>
+          <LocalCodexReportBadge />
+          <LocalCodexTypeBadges metadata={log.local_request_metadata} />
+        </>
+      ) : <StreamBadge stream={log.stream} />}
+      {log.tool_call && (
+        <Badge
+          variant="outline"
+          className={cn(usageRequestTypeBadgeClass, 'border-violet-300 bg-violet-50 text-violet-800 dark:border-violet-700 dark:bg-violet-950 dark:text-violet-200')}
+        >
+          <Wrench aria-hidden="true" className="size-3" />
+          {t('usage.toolCall')}
+        </Badge>
+      )}
+    </>
+  )
+}
+
 const modelPieColors = [
   'var(--color-primary)',
   'var(--color-chart-2, #8b7bd8)',
@@ -1530,24 +1812,25 @@ export default function Usage() {
   const [logsTotal, setLogsTotal] = useState(0)
   const [logsLoading, setLogsLoading] = useState(false)
   const [errorSummary, setErrorSummary] = useState<OpsErrorSummary | null>(null)
+  const [hasShownErrorSummary, setHasShownErrorSummary] = useState(false)
   const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
   const [filterStatus, setFilterStatus] = useState<UsageStatusFilter>('')
   const [filterModel, setFilterModel] = useState('')
-  const [filterEndpoint, setFilterEndpoint] = useState('')
+  const [filterEndpoint, setFilterEndpoint] = useState<readonly string[]>(USAGE_ENDPOINTS)
   const [filterApiKeyId, setFilterApiKeyId] = useState('')
   const [filterAccountId, setFilterAccountId] = useState(getInitialUsageAccountID)
   // 从表格行点击进入账号筛选时记住邮箱/名称,筛选 chip 显示可读身份而不是裸 ID;URL 带入的只有 ID。
   const [filterAccountLabel, setFilterAccountLabel] = useState('')
-  const [filterFast, setFilterFast] = useState('')
-  const [filterUltra, setFilterUltra] = useState('')
-  const [filterModelMismatch, setFilterModelMismatch] = useState(false)
+  const [filterFast, setFilterFast] = useState<readonly string[]>(USAGE_BINARY_OPTIONS)
+  const [filterUltra, setFilterUltra] = useState<readonly string[]>(USAGE_BINARY_OPTIONS)
+  const [filterModelMismatch, setFilterModelMismatch] = useState<readonly string[]>(USAGE_BINARY_OPTIONS)
   // 关闭「显示上游模型不一致」后，筛选参数不再带上这项；ref 让筛选回调不用等设置加载完再重建。
   const showUpstreamModelMismatchRef = useRef(true)
-  const [filterType, setFilterType] = useState<UsageTypeFilter>('')
-  const [filterErrorKind, setFilterErrorKind] = useState('')
-  const [filterRetry, setFilterRetry] = useState<UsageRetryFilter>('')
-  const [filterTransport, setFilterTransport] = useState<UsageTransportFilter>('')
+  const [filterType, setFilterType] = useState<readonly string[]>(DEFAULT_USAGE_TYPES)
+  const [filterErrorKind, setFilterErrorKind] = useState<readonly string[]>(USAGE_ERROR_KINDS)
+  const [filterRetry, setFilterRetry] = useState<readonly string[]>(USAGE_BINARY_OPTIONS)
+  const [filterTransport, setFilterTransport] = useState<readonly string[]>(USAGE_TRANSPORTS)
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
   const [apiKeys, setAPIKeys] = useState<APIKeyRow[]>([])
   const [modelOptions, setModelOptions] = useState<string[]>([])
@@ -1622,29 +1905,32 @@ export default function Usage() {
       end,
       q: searchQuery || undefined,
       model: filterModel || undefined,
-      endpoint: filterEndpoint || undefined,
+      endpoint: hasAllUsageOptions(filterEndpoint, USAGE_ENDPOINTS) ? undefined : filterEndpoint,
       apiKeyId: filterApiKeyId || undefined,
       accountId: filterAccountId || undefined,
-      fast: filterFast || undefined,
-      ultra: filterUltra || undefined,
-      upstreamModelMismatch: showUpstreamModelMismatchRef.current && filterModelMismatch ? 'true' : undefined,
-      stream: filterType === 'stream' ? 'true' : filterType === 'sync' ? 'false' : undefined,
-      compact: filterType === 'compact' ? 'true' : undefined,
-      hasCompactionHistory: filterType === 'history' ? 'true' : undefined,
+      fast: usageBooleanFilter(filterFast),
+      ultra: usageBooleanFilter(filterUltra),
+      upstreamModelMismatch: showUpstreamModelMismatchRef.current ? usageBooleanFilter(filterModelMismatch) : undefined,
+      types: filterType.includes('stream') && filterType.includes('sync') ? undefined : filterType,
       channel: channel || undefined,
-      retry: filterRetry || undefined,
-      viaWebsocket: filterTransport === 'ws' ? 'true' : filterTransport === 'http' ? 'false' : undefined,
+      retry: usageBooleanFilter(filterRetry),
+      viaWebsocket: filterTransport.length === 1 ? String(filterTransport[0] === 'ws') : undefined,
+      noMatches: [filterEndpoint, filterType, filterFast, filterUltra, filterRetry, filterTransport].some((values) => values.length === 0)
+        || (showUpstreamModelMismatchRef.current && filterModelMismatch.length === 0),
     }
   }, [timeRange, customRange, searchQuery, filterModel, filterEndpoint, filterApiKeyId, filterAccountId, filterFast, filterUltra, filterModelMismatch, filterType, channel, filterRetry, filterTransport])
 
   const buildLogFilterParams = useCallback(() => {
+    const dimensions = buildDimensionFilterParams()
     return {
-      ...buildDimensionFilterParams(),
+      ...dimensions,
+      includeToolCalls: filterType.includes(TOOL_CALL_USAGE_TYPE),
+      noMatches: dimensions.noMatches || filterErrorKind.length === 0,
       status: filterStatus && filterStatus !== 'error' ? filterStatus : undefined,
       errorOnly: filterStatus === 'error' ? 'true' : undefined,
-      errorKind: filterErrorKind || undefined,
+      errorKind: hasAllUsageOptions(filterErrorKind, USAGE_ERROR_KINDS) ? undefined : filterErrorKind,
     }
-  }, [buildDimensionFilterParams, filterStatus, filterErrorKind])
+  }, [buildDimensionFilterParams, filterType, filterStatus, filterErrorKind])
 
   // 选中某个账号(或密钥/模型/搜索)后,卡片只统计命中的请求;累计字段始终全局。
   // 若 loadStats 依赖 buildDimensionFilterParams,则每次筛选变化都会让 useDataLoader
@@ -1740,7 +2026,10 @@ export default function Usage() {
         status: undefined,
         errorOnly: undefined,
       })
-      if (request === summaryRequestRef.current && filter === logFilterRef.current) setErrorSummary(summary)
+      if (request === summaryRequestRef.current && filter === logFilterRef.current) {
+        setErrorSummary(summary)
+        if (summary.total_errors > 0) setHasShownErrorSummary(true)
+      }
     } catch {
       if (request === summaryRequestRef.current && filter === logFilterRef.current) setErrorSummary(null)
     }
@@ -1811,7 +2100,19 @@ export default function Usage() {
   }, [showAnalysis])
 
   const { stats, settings } = data
-  const quotaRates = new Map(stats?.quota_plans?.map(({ plan, usd_per_percent }) => [plan, usd_per_percent]))
+  const quotaPlans = stats?.quota_plans ?? []
+  const quotaRates = new Map(quotaPlans.filter((item) => item.source !== 'codex-local')
+    .map(({ plan, usd_per_percent }) => [plan, usd_per_percent]))
+  const localQuotaPlans = quotaPlans.filter((item) => item.source === 'codex-local')
+  const quotaRateForLog = (log: UsageLog) => {
+    if (log.quota_usd_per_percent) return log.quota_usd_per_percent
+    if (!isLocalCodexReport(log) || log.quota_plan) return quotaRates.get(log.quota_plan ?? '')
+    const reference = log.local_quota_reference
+    if (!reference) return undefined
+    const matching = localQuotaPlans.filter((plan) => plan.pool_id === reference.pool_id &&
+      (!reference.plan || plan.plan === reference.plan))
+    return matching.length === 1 ? matching[0].usd_per_percent : undefined
+  }
   // 卡片还停留在上一组筛选的结果上:加载中先压暗,加载失败(慢库超时等)就遮住旧数字,
   // 不能让旧区间的数字顶着新区间的标签显示。
   const statsOutdated = data.version !== statsFiltersVersion
@@ -1821,8 +2122,8 @@ export default function Usage() {
   showUpstreamModelMismatchRef.current = showUpstreamModelMismatch
 
   useEffect(() => {
-    if (!showUpstreamModelMismatch && filterModelMismatch) {
-      setFilterModelMismatch(false)
+    if (!showUpstreamModelMismatch && filterModelMismatch !== USAGE_BINARY_OPTIONS) {
+      setFilterModelMismatch(USAGE_BINARY_OPTIONS)
       setPage(1)
     }
   }, [showUpstreamModelMismatch, filterModelMismatch])
@@ -1891,30 +2192,19 @@ export default function Usage() {
   const avgDurationMs = stats?.avg_duration_ms ?? 0
   const successRequests = rangeRequests - Math.round(rangeRequests * errorRate / 100)
   const showAPIKeyFilter = !apiKeyLoadFailed && apiKeys.length > 0
-  const advancedFilterCount = [
-    filterEndpoint,
-    filterType,
-    filterFast,
-    filterUltra,
-    showUpstreamModelMismatch && filterModelMismatch ? 'true' : '',
-    filterErrorKind,
-    filterRetry,
-    filterTransport,
-  ].filter(Boolean).length
+  const advancedFilterActive = {
+    endpoint: !hasAllUsageOptions(filterEndpoint, USAGE_ENDPOINTS),
+    type: !hasAllUsageOptions(filterType, DEFAULT_USAGE_TYPES),
+    fast: filterFast.length !== USAGE_BINARY_OPTIONS.length,
+    ultra: filterUltra.length !== USAGE_BINARY_OPTIONS.length,
+    mismatch: showUpstreamModelMismatch && filterModelMismatch.length !== USAGE_BINARY_OPTIONS.length,
+    error: !hasAllUsageOptions(filterErrorKind, USAGE_ERROR_KINDS),
+    retry: filterRetry.length !== USAGE_BINARY_OPTIONS.length,
+    transport: filterTransport.length !== USAGE_TRANSPORTS.length,
+  }
+  const advancedFilterCount = Object.values(advancedFilterActive).filter(Boolean).length
   const hasActiveFilters = Boolean(
-    searchInput
-    || filterStatus
-    || filterModel
-    || filterEndpoint
-    || filterApiKeyId
-    || filterAccountId
-    || filterType
-    || filterFast
-    || filterUltra
-    || (showUpstreamModelMismatch && filterModelMismatch)
-    || filterErrorKind
-    || filterRetry
-    || filterTransport,
+    searchInput || filterStatus || filterModel || filterApiKeyId || filterAccountId || advancedFilterCount,
   )
   const statusFilterOptions: Array<{ value: UsageStatusFilter; label: string; tone?: string }> = [
     { value: '', label: t('usage.statusAll') },
@@ -1945,17 +2235,17 @@ export default function Usage() {
     setSearchQuery('')
     setFilterStatus('')
     setFilterModel('')
-    setFilterEndpoint('')
+    setFilterEndpoint(USAGE_ENDPOINTS)
     setFilterApiKeyId('')
     setFilterAccountId('')
     setFilterAccountLabel('')
-    setFilterType('')
-    setFilterFast('')
-    setFilterUltra('')
-    setFilterModelMismatch(false)
-    setFilterErrorKind('')
-    setFilterRetry('')
-    setFilterTransport('')
+    setFilterType(DEFAULT_USAGE_TYPES)
+    setFilterFast(USAGE_BINARY_OPTIONS)
+    setFilterUltra(USAGE_BINARY_OPTIONS)
+    setFilterModelMismatch(USAGE_BINARY_OPTIONS)
+    setFilterErrorKind(USAGE_ERROR_KINDS)
+    setFilterRetry(USAGE_BINARY_OPTIONS)
+    setFilterTransport(USAGE_TRANSPORTS)
     setPage(1)
   }
 
@@ -2011,7 +2301,7 @@ export default function Usage() {
         />
 
         <div key={channel || 'all'} className="space-y-6 animate-channel-switch-in">
-        <div className="relative space-y-6">
+        <div className="relative space-y-6 [overflow-anchor:none]">
         {statsOutdatedFailed && (
           <div role="alert" className="absolute inset-0 z-10 flex items-start justify-center rounded-xl bg-background/85 p-6 backdrop-blur-sm">
             <div className="flex max-w-xl flex-col items-center gap-3 text-center text-sm">
@@ -2143,11 +2433,11 @@ export default function Usage() {
         </div>
         </div>
 
-        {/* Logs table */}
-        <Card>
+        {/* Keep the request controls scrollable even when filtering leaves no rows. */}
+        <Card className="min-h-dvh">
           <CardContent className="p-4">
-            <div className="mb-4 flex items-center justify-between gap-3 overflow-visible max-lg:flex-col max-lg:items-stretch max-lg:overflow-visible">
-              <div className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+            <div className="mb-4 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 lg:grid-cols-[auto_minmax(0,1fr)_auto]">
+              <div className="flex min-w-0 flex-col gap-2 max-lg:col-span-2 sm:flex-row sm:items-center sm:gap-3">
                 <h3 className="shrink-0 whitespace-nowrap text-base font-semibold text-foreground">{t('usage.requestLogs')}</h3>
                 <div className="inline-flex max-w-full flex-wrap rounded-xl border border-border/70 bg-muted/40 p-1 shadow-2xs">
                   {USAGE_TIME_RANGE_OPTIONS.map((key) => {
@@ -2156,15 +2446,16 @@ export default function Usage() {
                       <button
                         key={key}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => {
                           setTimeRange(key)
                           setPage(1)
                           setShowCustomPopover(false)
                         }}
                         className={cn(
-                          'whitespace-nowrap px-3 py-1.5 text-xs font-semibold rounded-lg transition-all duration-150',
+                          'whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors',
                           active
-                            ? 'bg-background text-foreground shadow-xs ring-1 ring-border/50 font-bold'
+                            ? 'bg-background text-foreground shadow-xs ring-1 ring-border/50'
                             : 'text-muted-foreground hover:bg-background/40 hover:text-foreground'
                         )}
                       >
@@ -2175,17 +2466,18 @@ export default function Usage() {
                   <button
                     ref={customChipRef}
                     type="button"
+                    aria-pressed={timeRange === 'custom'}
+                    aria-expanded={showCustomPopover}
+                    title={timeRange === 'custom' && customRange ? t('usage.customRangeChipApplied') : undefined}
                     onClick={() => setShowCustomPopover((v) => !v)}
                     className={cn(
-                      'whitespace-nowrap px-3 py-1.5 text-xs font-semibold rounded-lg transition-all duration-150',
+                      'whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors',
                       timeRange === 'custom'
-                        ? 'bg-background text-foreground shadow-xs ring-1 ring-border/50 font-bold'
+                        ? 'bg-background text-foreground shadow-xs ring-1 ring-border/50'
                         : 'text-muted-foreground hover:bg-background/40 hover:text-foreground'
                     )}
                   >
-                    {timeRange === 'custom' && customRange
-                      ? t('usage.customRangeChipApplied')
-                      : t('usage.customRange')}
+                    {t('usage.customRange')}
                   </button>
                 </div>
                 {showCustomPopover && (
@@ -2202,9 +2494,17 @@ export default function Usage() {
                   />
                 )}
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <span className="whitespace-nowrap text-xs text-muted-foreground">{logsLoading ? t('common.loading') : t('usage.recordsCount', { count: logsTotal })}</span>
-                {runningCount > 0 && <span role="status" className="text-xs font-medium text-sky-700 dark:text-sky-300">{t('usage.runningCount', { count: runningCount })}</span>}
+              <div className="flex min-w-0 items-center gap-2 text-xs lg:justify-end">
+                <span className="truncate tabular-nums text-muted-foreground" title={t('usage.recordsCount', { count: logsTotal })}>
+                  {t('usage.recordsCount', { count: logsTotal })}
+                </span>
+                {runningCount > 0 && (
+                  <span role="status" className="truncate font-medium text-sky-700 dark:text-sky-300" title={t('usage.runningCount', { count: runningCount })}>
+                    {t('usage.runningCount', { count: runningCount })}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 max-lg:justify-self-start">
                 <Button
                   variant="outline"
                   size="sm"
@@ -2282,40 +2582,6 @@ export default function Usage() {
               ) : null}
             </div>
 
-            {/* 错误摘要：不受上方状态按钮影响，便于在各错误类别之间快速切换 */}
-            {errorSummary && errorSummary.total_errors > 0 ? (
-              <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7">
-                {[
-                  { label: t('usage.errorTotal'), value: errorSummary.total_errors, status: 'error' as UsageStatusFilter },
-                  { label: '4xx', value: errorSummary.status_4xx, status: '4xx' as UsageStatusFilter },
-                  { label: '5xx', value: errorSummary.status_5xx, status: '5xx' as UsageStatusFilter },
-                  { label: '401', value: errorSummary.unauthorized, status: '401' as UsageStatusFilter },
-                  { label: '429', value: errorSummary.rate_limited, status: '429' as UsageStatusFilter },
-                  { label: '499', value: errorSummary.canceled, status: '499' as UsageStatusFilter },
-                  { label: t('usage.retryRequests'), value: errorSummary.retry_attempts, retry: 'true' as UsageRetryFilter },
-                ].map((item) => (
-                  <button
-                    key={item.label}
-                    type="button"
-                    onClick={() => {
-                      if (item.status) setFilterStatus(item.status)
-                      if (item.retry) {
-                        setFilterRetry(item.retry)
-                        setFilterStatus('error')
-                      }
-                      setPage(1)
-                    }}
-                    className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3 py-2 text-left transition-colors hover:border-primary/30 hover:bg-primary/5"
-                  >
-                    <span className="truncate text-[11px] font-medium text-muted-foreground">{item.label}</span>
-                    <span className="font-geist-mono text-[13px] font-semibold tabular-nums text-foreground">
-                      {item.value.toLocaleString()}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            ) : null}
-
             {/* 主筛选栏 */}
             <div className="toolbar-surface mb-4 overflow-visible">
               <div className="flex flex-wrap items-center gap-2 max-lg:gap-1.5">
@@ -2365,24 +2631,24 @@ export default function Usage() {
                 >
                   <SlidersHorizontal className="size-3.5" />
                   {t('usage.moreFilters')}
-                  {advancedFilterCount > 0 ? (
-                    <span className="rounded-full bg-primary px-1.5 text-[10px] font-semibold leading-4 text-primary-foreground">
-                      {advancedFilterCount}
-                    </span>
-                  ) : null}
+                  <span
+                    aria-hidden={advancedFilterCount === 0}
+                    className={cn('size-4 rounded-full bg-primary text-center text-[10px] font-semibold leading-4 text-primary-foreground', advancedFilterCount === 0 && 'invisible')}
+                  >
+                    {advancedFilterCount}
+                  </span>
                   <ChevronDown className={cn('size-3.5 transition-transform', showAdvancedFilters && 'rotate-180')} />
                 </button>
 
-                {hasActiveFilters ? (
-                  <button
-                    type="button"
-                    onClick={resetLogFilters}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
-                  >
-                    <X className="size-3.5" />
-                    {t('usage.clearFilters')}
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  disabled={!hasActiveFilters}
+                  onClick={resetLogFilters}
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
+                >
+                  <X className="size-3.5" />
+                  {t('usage.clearFilters')}
+                </button>
 
                 <div className="ml-auto shrink-0">
                   <ColumnSettingsMenu
@@ -2417,124 +2683,128 @@ export default function Usage() {
 
               {showAdvancedFilters ? (
                 <div className="mt-3 grid grid-cols-1 gap-2 border-t border-border/70 pt-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-                  <Select
-                    compact
-                    value={filterEndpoint}
-                    onValueChange={(value) => { setFilterEndpoint(value); setPage(1) }}
-                    placeholder={t('usage.allEndpoints')}
-                    options={[
-                      { label: t('usage.allEndpoints'), value: '' },
-                      { label: '/v1/chat/completions', value: '/v1/chat/completions' },
-                      { label: '/v1/responses', value: '/v1/responses' },
-                      { label: '/v1/images/generations', value: '/v1/images/generations' },
-                      { label: '/v1/images/edits', value: '/v1/images/edits' },
-                      { label: '/v1/messages', value: '/v1/messages' },
-                    ]}
+                  <UsageFilterMultiSelect
+                    label={t('usage.tableEndpoint')}
+                    values={filterEndpoint}
+                    active={advancedFilterActive.endpoint}
+                    onChange={(values) => { setFilterEndpoint(values); setPage(1) }}
+                    options={USAGE_ENDPOINTS.map((value) => ({
+                      value,
+                      label: value === LOCAL_CODEX_USAGE_ENDPOINT ? t('usage.localCodexReport') : value,
+                    }))}
                   />
-                  <Select
-                    compact
-                    value={filterType}
-                    onValueChange={(value) => { setFilterType(value as UsageTypeFilter); setPage(1) }}
-                    placeholder={t('usage.allTypes')}
+                  <UsageFilterMultiSelect
+                    label={t('usage.tableType')}
+                    values={filterType}
+                    active={advancedFilterActive.type}
+                    onChange={(values) => { setFilterType(values); setPage(1) }}
                     options={[
-                      { label: t('usage.allTypes'), value: '' },
-                      { label: 'Stream', value: 'stream' },
-                      { label: 'Sync', value: 'sync' },
+                      { label: t('usage.streamCall'), value: 'stream' },
+                      { label: t('usage.nonStreamCall'), value: 'sync' },
+                      { label: t('usage.localCodexReport'), value: 'local-report' },
                       { label: t('usage.compactionTrigger'), value: 'compact' },
                       { label: t('usage.compactionHistory'), value: 'history' },
+                      { label: t('usage.toolCall'), value: TOOL_CALL_USAGE_TYPE },
                     ]}
                   />
-                  <Select
-                    compact
-                    value={filterErrorKind}
-                    onValueChange={(value) => { setFilterErrorKind(value); setPage(1) }}
-                    placeholder={t('usage.allErrorKinds')}
-                    options={[
-                      { label: t('usage.allErrorKinds'), value: '' },
-                      { label: 'rate_limited_model', value: 'rate_limited_model' },
-                      { label: 'client', value: 'client' },
-                      { label: 'server', value: 'server' },
-                      { label: 'unauthorized', value: 'unauthorized' },
-                      { label: 'transport', value: 'transport' },
-                      { label: 'usage_limit', value: 'usage_limit' },
-                      { label: 'payment_required', value: 'payment_required' },
-                      { label: 'cyber_policy', value: 'cyber_policy' },
-                      { label: 'upstream_error', value: 'upstream_error' },
-                      { label: 'upstream_timeout', value: 'upstream_timeout' },
-                    ]}
+                  <UsageFilterMultiSelect
+                    label={t('usage.filterErrorKind')}
+                    values={filterErrorKind}
+                    active={advancedFilterActive.error}
+                    onChange={(values) => { setFilterErrorKind(values); setPage(1) }}
+                    options={USAGE_ERROR_KINDS.map((value) => ({ label: value, value }))}
                   />
-                  <Select
-                    compact
-                    value={filterRetry}
-                    onValueChange={(value) => { setFilterRetry(value as UsageRetryFilter); setPage(1) }}
-                    placeholder={t('usage.allAttempts')}
+                  <UsageFilterMultiSelect
+                    label={t('usage.filterAttempt')}
+                    values={filterRetry}
+                    active={advancedFilterActive.retry}
+                    onChange={(values) => { setFilterRetry(values); setPage(1) }}
                     options={[
-                      { label: t('usage.allAttempts'), value: '' },
                       { label: t('usage.initialRequests'), value: 'false' },
                       { label: t('usage.retryRequests'), value: 'true' },
                     ]}
                   />
-                  <Select
-                    compact
-                    value={filterTransport}
-                    onValueChange={(value) => { setFilterTransport(value as UsageTransportFilter); setPage(1) }}
-                    placeholder={t('usage.allTransports')}
+                  <UsageFilterMultiSelect
+                    label={t('usage.filterTransport')}
+                    values={filterTransport}
+                    active={advancedFilterActive.transport}
+                    onChange={(values) => { setFilterTransport(values); setPage(1) }}
                     options={[
-                      { label: t('usage.allTransports'), value: '' },
                       { label: 'HTTP', value: 'http' },
                       { label: 'WebSocket', value: 'ws' },
                     ]}
                   />
-                  <div className="flex min-w-0 gap-2">
-                  {showFastFilter ? (
-                    <button
-                      type="button"
-                      onClick={() => { setFilterFast(filterFast === 'true' ? '' : 'true'); setPage(1) }}
-                      className={cn(
-                        'inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-2.5 text-[13px] font-medium transition-colors',
-                        filterFast === 'true'
-                          ? 'border-blue-500/40 bg-blue-500/12 text-blue-600 dark:bg-blue-500/20 dark:text-blue-400'
-                          : 'border-border bg-background text-muted-foreground hover:bg-muted/50 hover:text-foreground',
-                      )}
-                    >
-                      <Zap className="size-3.5" />
-                      Fast
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    title={t('usage.ultraModeHint')}
-                    onClick={() => { setFilterUltra(filterUltra === 'true' ? '' : 'true'); setPage(1) }}
-                    className={cn(
-                      'inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-2.5 text-[13px] font-medium transition-colors',
-                      filterUltra === 'true'
-                        ? 'border-violet-500/40 bg-violet-500/12 text-violet-600 dark:bg-violet-500/20 dark:text-violet-300'
-                        : 'border-border bg-background text-muted-foreground hover:bg-muted/50 hover:text-foreground',
-                    )}
-                  >
-                    <Sparkles className="size-3.5" />
-                    Ultra
-                  </button>
-                  {showUpstreamModelMismatch ? (
-                    <button
-                      type="button"
-                      title={t('usage.filterModelMismatchHint')}
-                      onClick={() => { setFilterModelMismatch(!filterModelMismatch); setPage(1) }}
-                      className={cn(
-                        'inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-2.5 text-[13px] font-medium transition-colors',
-                        filterModelMismatch
-                          ? 'border-orange-500/40 bg-orange-500/12 text-orange-600 dark:bg-orange-500/20 dark:text-orange-300'
-                          : 'border-border bg-background text-muted-foreground hover:bg-muted/50 hover:text-foreground',
-                      )}
-                    >
-                      <AlertTriangle className="size-3.5" />
-                      {t('usage.filterModelMismatch')}
-                    </button>
-                  ) : null}
-                  </div>
+                  {showFastFilter && (
+                    <UsageFilterMultiSelect
+                      label={t('usage.filterSpeed')}
+                      values={filterFast}
+                      active={advancedFilterActive.fast}
+                      onChange={(values) => { setFilterFast(values); setPage(1) }}
+                      options={[
+                        { label: t('usage.billingTierStandard'), value: 'false' },
+                        { label: 'Fast', value: 'true' },
+                      ]}
+                    />
+                  )}
+                  <UsageFilterMultiSelect
+                    label="Ultra"
+                    values={filterUltra}
+                    active={advancedFilterActive.ultra}
+                    onChange={(values) => { setFilterUltra(values); setPage(1) }}
+                    options={[
+                      { label: t('usage.filterNonUltra'), value: 'false' },
+                      { label: 'Ultra', value: 'true' },
+                    ]}
+                  />
+                  {showUpstreamModelMismatch && (
+                    <UsageFilterMultiSelect
+                      label={t('usage.filterModelMatchStatus')}
+                      values={filterModelMismatch}
+                      active={advancedFilterActive.mismatch}
+                      onChange={(values) => { setFilterModelMismatch(values); setPage(1) }}
+                      options={[
+                        { label: t('usage.filterModelMatch'), value: 'false' },
+                        { label: t('usage.filterModelMismatch'), value: 'true' },
+                      ]}
+                    />
+                  )}
                 </div>
               ) : null}
             </div>
+
+            {/* 错误摘要放在筛选控件下方，数据刷新时保留已显示的快捷按钮 */}
+            {hasShownErrorSummary ? (
+              <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7">
+                {[
+                  { label: t('usage.errorTotal'), value: errorSummary?.total_errors, status: 'error' as UsageStatusFilter },
+                  { label: '4xx', value: errorSummary?.status_4xx, status: '4xx' as UsageStatusFilter },
+                  { label: '5xx', value: errorSummary?.status_5xx, status: '5xx' as UsageStatusFilter },
+                  { label: '401', value: errorSummary?.unauthorized, status: '401' as UsageStatusFilter },
+                  { label: '429', value: errorSummary?.rate_limited, status: '429' as UsageStatusFilter },
+                  { label: '499', value: errorSummary?.canceled, status: '499' as UsageStatusFilter },
+                  { label: t('usage.retryRequests'), value: errorSummary?.retry_attempts, retry: 'true' },
+                ].map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    onClick={() => {
+                      if (item.status) setFilterStatus(item.status)
+                      if (item.retry) {
+                        setFilterRetry([item.retry])
+                        setFilterStatus('error')
+                      }
+                      setPage(1)
+                    }}
+                    className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/25 px-3 py-2 text-left transition-colors hover:border-primary/30 hover:bg-primary/5"
+                  >
+                    <span className="truncate text-[11px] font-medium text-muted-foreground">{item.label}</span>
+                    <span className="font-geist-mono text-[13px] font-semibold tabular-nums text-foreground">
+                      {item.value?.toLocaleString() ?? '—'}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
 
             <StateShell
               variant="section"
@@ -2563,14 +2833,16 @@ export default function Usage() {
                               disabled={log.request_state === 'running'}
                               onClick={() => { setFilterStatus(String(log.status_code) as UsageStatusFilter); setPage(1) }}
                               className="rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                              title={t('usage.filterByStatus', { status: log.status_code })}
+                              title={isLocalCodexReport(log) && log.status_code === 200
+                                ? t('usage.localCompletedStatus')
+                                : t('usage.filterByStatus', { status: log.status_code })}
                             >
                               <StatusCodeBadge log={log} />
                             </button>
                           )}
-                          {log.id > 0 && <ConversationDetails logId={log.id} />}
+                          <UsageConversation log={log} />
                           {log.upstream_error_kind === 'cyber_policy' ? <CyberPolicyDetailButton log={log} /> : null}
-                          {visibleColumns.type && log.via_websocket ? (
+                          {visibleColumns.type && !isLocalCodexReport(log) && log.via_websocket ? (
                             <Badge
                               variant="outline"
                               className="border-transparent bg-cyan-500/12 text-[11px] font-semibold uppercase text-cyan-600 dark:bg-cyan-500/20 dark:text-cyan-400"
@@ -2600,11 +2872,11 @@ export default function Usage() {
                                   title={log.channel === 'grok' ? 'Grok' : log.channel === 'antigravity' ? 'Antigravity' : log.channel === 'claude' ? 'Claude' : log.channel === 'kiro' ? 'Kiro' : 'Codex'}
                                 />
                               )}
-                              <span className="min-w-0 break-all text-left">{log.model || '-'}</span>
+                              <UsageModelLabel log={log} />
                             </Badge>
                           )}
-                          <ReasoningEffortBadge effort={log.reasoning_effort} effectiveEffort={log.effective_reasoning_effort} />
-                          {visibleColumns.type && isFastTier(log.billing_service_tier || log.service_tier) ? (
+                          <UsageReasoningEffort log={log} />
+                          {visibleColumns.type && !isLocalCodexReport(log) && isFastTier(log.billing_service_tier || log.service_tier) ? (
                             <Badge
                               variant="outline"
                               className="gap-0.5 border-transparent bg-blue-500/12 text-[11px] font-semibold text-blue-600 dark:bg-blue-500/20 dark:text-blue-400"
@@ -2613,7 +2885,6 @@ export default function Usage() {
                               {formatServiceTierLabel(t, log.billing_service_tier || log.service_tier)}
                             </Badge>
                           ) : null}
-                          {visibleColumns.type && <StreamBadge stream={log.stream} />}
                           {visibleColumns.type && <UsageDaybreakBadge program={log.daybreak_program} />}
                           <CompactionBadges
                             compact={log.compact}
@@ -2631,6 +2902,12 @@ export default function Usage() {
                         )}
                       </div>
 
+                      {visibleColumns.type && (
+                        <div data-usage-request-types className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-muted-foreground">{t('usage.tableType')}</span>
+                          <UsageRequestTypeBadges log={log} />
+                        </div>
+                      )}
                       {visibleColumns.error && <UsageErrorSummaryCell log={log} mobile />}
 
                       {hasDetails && (
@@ -2665,7 +2942,7 @@ export default function Usage() {
                           {visibleColumns.endpoint && (
                             <div className="truncate font-mono">
                               <span className="font-sans font-semibold text-foreground/80">{t('usage.tableEndpoint')}: </span>
-                              {log.inbound_endpoint || log.endpoint || '-'}
+                              <UsageEndpointText value={log.inbound_endpoint || log.endpoint || '-'} />
                             </div>
                           )}
                           {visibleColumns.userAgent && (
@@ -2699,7 +2976,7 @@ export default function Usage() {
                             <div className="rounded-lg border border-border/70 bg-card/60 px-2.5 py-2">
                               <div className="text-[11px] font-semibold text-muted-foreground">{t('usage.tableCached')}</div>
                               <div className="mt-1.5">
-                                <UsageCacheBadges log={log} align="start" />
+                                <UsageCacheCell log={log} align="start" />
                               </div>
                             </div>
                           )}
@@ -2712,7 +2989,7 @@ export default function Usage() {
                                 {t('usage.tableTiming')}
                               </div>
                               <div className="mt-1.5">
-                                <TimingCell log={log} />
+                                <UsageTiming log={log} />
                               </div>
                             </div>
                           )}
@@ -2725,7 +3002,7 @@ export default function Usage() {
                                 {t('usage.tableTokensPerSec')}
                               </div>
                               <div className="mt-1">
-                                <TokensPerSecCell log={log} />
+                                <UsageTokensPerSec log={log} />
                               </div>
                             </div>
                           )}
@@ -2733,7 +3010,7 @@ export default function Usage() {
                             <div className="rounded-lg border border-border/70 bg-card/60 px-2.5 py-2">
                               <div className="text-[11px] font-semibold text-muted-foreground">{t('usage.tableCost')}</div>
                               <div className="mt-1">
-                                <UsageCostCell log={log} usdPerPercent={quotaRates.get(log.quota_plan ?? '')} />
+                                <UsageCostCell log={log} usdPerPercent={quotaRateForLog(log)} />
                               </div>
                             </div>
                           )}
@@ -2835,16 +3112,18 @@ export default function Usage() {
                                   disabled={log.request_state === 'running'}
                                   onClick={() => { setFilterStatus(String(log.status_code) as UsageStatusFilter); setPage(1) }}
                                   className="rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                  title={t('usage.filterByStatus', { status: log.status_code })}
+                                  title={isLocalCodexReport(log) && log.status_code === 200
+                                    ? t('usage.localCompletedStatus')
+                                    : t('usage.filterByStatus', { status: log.status_code })}
                                 >
                                   <StatusCodeBadge log={log} />
                                 </button>
                                 {log.upstream_error_kind === 'cyber_policy' ? <CyberPolicyDetailButton log={log} /> : null}
                               </div>
                             </TableCell>,
-                            model: <TableCell>
+                            model: <TableCell className="min-w-36">
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                {log.via_websocket && (
+                                {!isLocalCodexReport(log) && log.via_websocket && (
                                   <Badge
                                     variant="outline"
                                     title="WebSocket"
@@ -2855,7 +3134,7 @@ export default function Usage() {
                                 )}
                                 <Badge
                                   variant="outline"
-                                  className={`${usageTableBadgeClass} ${usageClickableFilterClass} ${log.ultra ? 'usage-ultra-model' : ''} ${filterModel === log.model ? 'border-primary/50 text-primary' : ''}`}
+                                  className={`${usageTableBadgeClass} ${usageClickableFilterClass} max-w-64 whitespace-nowrap ${log.ultra ? 'usage-ultra-model' : ''} ${filterModel === log.model ? 'border-primary/50 text-primary' : ''}`}
                                   role="button"
                                   tabIndex={0}
                                   title={usageRequestedModelTitle(
@@ -2874,13 +3153,13 @@ export default function Usage() {
                                       title={log.channel === 'grok' ? 'Grok' : log.channel === 'antigravity' ? 'Antigravity' : log.channel === 'claude' ? 'Claude' : log.channel === 'kiro' ? 'Kiro' : 'Codex'}
                                     />
                                   )}
-                                  {log.model || '-'}
+                                  <UsageModelLabel log={log} singleLine />
                                 </Badge>
-                                <ReasoningEffortBadge effort={log.reasoning_effort} effectiveEffort={log.effective_reasoning_effort} />
+                                <UsageReasoningEffort log={log} />
                                 {isImageUsageLog(log) && (
                                   <ImageUsageBadge log={log} />
                                 )}
-                                {isFastTier(log.billing_service_tier || log.service_tier) && (
+                                {!isLocalCodexReport(log) && isFastTier(log.billing_service_tier || log.service_tier) && (
                                   <Badge
                                     variant="outline"
                                     className="text-[11px] font-semibold gap-0.5 border-transparent bg-blue-500/12 text-blue-600 dark:bg-blue-500/20 dark:text-blue-400"
@@ -2937,9 +3216,9 @@ export default function Usage() {
                                 <UsageEndpointText value={log.inbound_endpoint || log.endpoint || '-'} />
                               </div>
                             </TableCell>,
-                            type: <TableCell>
+                            type: <TableCell data-usage-request-types>
                               <div className="flex flex-col items-start gap-1.5">
-                                <StreamBadge stream={log.stream} />
+                                <UsageRequestTypeBadges log={log} />
                                 <UsageDaybreakBadge program={log.daybreak_program} />
                                 <CompactionBadges
                                   compact={log.compact}
@@ -2966,7 +3245,7 @@ export default function Usage() {
                               )}
                             </TableCell>,
                             cached: <TableCell className="text-right">
-                              <UsageCacheBadges log={log} />
+                              <UsageCacheCell log={log} />
                             </TableCell>,
                             wsAcquire: <TableCell className="text-right">
                               {(log.ws_acquire_ms ?? 0) > 0 ? (
@@ -2979,13 +3258,13 @@ export default function Usage() {
                               ) : <span className={`${usageTableMonoClass} text-muted-foreground/50`}>-</span>}
                             </TableCell>,
                             timing: <TableCell className="text-right">
-                              <TimingCell log={log} />
+                              <UsageTiming log={log} />
                             </TableCell>,
                             tokensPerSec: <TableCell className="text-right">
-                              <TokensPerSecCell log={log} />
+                              <UsageTokensPerSec log={log} />
                             </TableCell>,
                             cost: <TableCell className="text-right">
-                              <UsageCostCell log={log} usdPerPercent={quotaRates.get(log.quota_plan ?? '')} />
+                              <UsageCostCell log={log} usdPerPercent={quotaRateForLog(log)} />
                             </TableCell>,
                             error: <TableCell>
                               <UsageErrorSummaryCell log={log} />
@@ -2993,7 +3272,11 @@ export default function Usage() {
                             time: <TableCell className={`${usageTableMonoClass} text-right whitespace-nowrap`}>
                               <UsageTimeCell value={log.created_at} />
                             </TableCell>,
-                            conversation: <TableCell>{log.id > 0 && <ConversationDetails logId={log.id} />}</TableCell>,
+                            conversation: <TableCell>
+                              <div className="flex items-center gap-1.5">
+                                <UsageConversation log={log} />
+                              </div>
+                            </TableCell>,
                           }
                           return (
                             <TableRow className={cn(insertedLogKeys.has(rowKey) && 'usage-log-insert')} data-request-state={log.request_state || 'completed'}>

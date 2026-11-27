@@ -22,6 +22,7 @@ export function buildModelShareData(
   stats: UsageModelStat[],
   metric: ModelShareMetric,
   otherLabel: string,
+  unattributed?: { label: string; value: number },
 ): { items: ModelShareItem[]; total: number } {
   const models = stats.map((item, index): ModelShareItem => {
     const requests = nonNegativeNumber(item.requests)
@@ -39,7 +40,6 @@ export function buildModelShareData(
     }
   }).sort((a, b) => b.value - a.value)
 
-  const total = models.reduce((sum, item) => sum + item.value, 0)
   const items = models.slice(0, 5)
   if (models.length > 5) {
     const other = models.slice(5).reduce<ModelShareItem>((sum, item) => ({
@@ -63,6 +63,21 @@ export function buildModelShareData(
     items.push(other)
   }
 
+  if (unattributed && unattributed.value > 0) {
+    items.push({
+      key: 'aggregate:unattributed',
+      model: unattributed.label,
+      requests: 0,
+      tokens: 0,
+      amount: 0,
+      errors: 0,
+      value: unattributed.value,
+      share: 0,
+      isOther: false,
+    })
+  }
+
+  const total = items.reduce((sum, item) => sum + item.value, 0)
   return {
     items: items.map((item) => ({
       ...item,

@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"github.com/codex2api/internal/liveupdates"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -141,6 +142,7 @@ func (db *DB) capturePendingUsage(input *UsageLogInput) uint64 {
 	p.log.ImageFormat = input.ImageFormat
 	p.log.VideoSeconds = input.VideoSeconds
 	p.log.HasCompactionHistory = input.HasCompactionHistory
+	p.log.ToolCall = input.ToolCall
 	p.log.Ultra = input.Ultra
 	p.log.DaybreakProgram = input.DaybreakProgram
 	p.log.WsAcquireMs = input.WsAcquireMs
@@ -198,6 +200,9 @@ func (db *DB) PendingUsageLogs(f UsageLogFilter) []*UsageLog {
 	return result
 }
 func pendingUsageMatches(row UsageLog, f UsageLogFilter) bool {
+	if !f.matchesUsageTypes(row) || len(f.Endpoints) > 0 && !slices.Contains(f.Endpoints, row.InboundEndpoint) {
+		return false
+	}
 	if !f.Start.IsZero() && row.CreatedAt.Before(f.Start) {
 		return false
 	}
@@ -226,7 +231,7 @@ func pendingUsageMatches(row UsageLog, f UsageLogFilter) bool {
 	if f.AccountID != nil && row.AccountID != *f.AccountID {
 		return false
 	}
-	if f.ErrorOnly || f.StatusCode != 0 || f.StatusFamily != "" || f.ErrorKind != "" {
+	if f.ErrorOnly || f.StatusCode != 0 || f.StatusFamily != "" || f.ErrorKind != "" || len(f.ErrorKinds) > 0 {
 		return false
 	}
 	if f.FastOnly != nil && (row.ServiceTier == "priority") != *f.FastOnly {
@@ -328,6 +333,7 @@ func (db *DB) UpdatePendingUsageProgress(requestID string, input UsageLogInput, 
 	}
 	p.log.Ultra = input.Ultra
 	p.log.HasCompactionHistory = input.HasCompactionHistory
+	p.log.ToolCall = input.ToolCall
 	if input.ErrorMessage != "" {
 		p.log.ErrorMessage = input.ErrorMessage
 		p.log.UpstreamErrorKind = input.UpstreamErrorKind

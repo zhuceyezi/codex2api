@@ -54,6 +54,10 @@ func (db *DB) SetConversationRetentionDays(ctx context.Context, days int) error 
 }
 
 func (db *DB) StoreConversation(ctx context.Context, value *Conversation) error {
+	return storeConversation(ctx, db.conn, value)
+}
+
+func storeConversation(ctx context.Context, exec sqlExecer, value *Conversation) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -66,7 +70,7 @@ func (db *DB) StoreConversation(ctx context.Context, value *Conversation) error 
 	if err := writer.Close(); err != nil {
 		return err
 	}
-	_, err = db.conn.ExecContext(ctx, `INSERT INTO request_conversations (request_id,created_at,payload) VALUES ($1,$2,$3)
+	_, err = exec.ExecContext(ctx, `INSERT INTO request_conversations (request_id,created_at,payload) VALUES ($1,$2,$3)
  ON CONFLICT(request_id) DO UPDATE SET payload=excluded.payload`, value.RequestID, value.CreatedAt, compressed.Bytes())
 	return err
 }

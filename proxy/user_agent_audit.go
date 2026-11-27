@@ -114,6 +114,11 @@ func UpstreamAttemptCount(ctx context.Context) int {
 	return 0
 }
 func recordUpstreamAttempt(ctx context.Context) {
+	if progress := progressFromContext(ctx); progress != nil {
+		progress.mu.Lock()
+		progress.input.ToolCall = false
+		progress.mu.Unlock()
+	}
 	if audit := userAgentAuditFromContext(ctx); audit != nil {
 		audit.mu.Lock()
 		audit.attempts++

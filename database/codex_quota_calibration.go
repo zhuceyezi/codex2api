@@ -4,7 +4,9 @@ import (
 	"context"
 	"log"
 	"math"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,11 +19,31 @@ const (
 	quotaMaxIdleGap      = 5 * time.Minute
 )
 
+type AdaptiveQuotaStatus struct {
+	projectionAt    time.Time
+	Phase           string    `json:"phase"`
+	USDPerPercent   float64   `json:"usd_per_percent"`
+	ObservedPercent float64   `json:"observed_percent"`
+	ObservedAt      time.Time `json:"observed_at"`
+	ResetsAt        time.Time `json:"resets_at"`
+	EstimatedUsed   *float64  `json:"estimated_used_percent,omitempty"`
+}
+
 type UsageQuotaPlan struct {
-	Plan          string           `json:"plan"`
-	Samples       int              `json:"samples"`
-	USDPerPercent float64          `json:"usd_per_percent,omitempty"`
-	Models        []UsageModelStat `json:"models"`
+	UnattributedQuotaPercent float64              `json:"unattributed_quota_percent,omitempty"`
+	CycleStart               *time.Time           `json:"cycle_start,omitempty"`
+	CycleEnd                 *time.Time           `json:"cycle_end,omitempty"`
+	Adaptive                 *AdaptiveQuotaStatus `json:"adaptive,omitempty"`
+	Source                   string               `json:"source,omitempty"`
+	PoolID                   string               `json:"pool_id,omitempty"`
+	RateBasis                string               `json:"rate_basis,omitempty"`
+	ObservedUsedPercent      *float64             `json:"observed_used_percent,omitempty"`
+	ObservedAt               *time.Time           `json:"observed_at,omitempty"`
+	ObservedResetsAt         *time.Time           `json:"observed_resets_at,omitempty"`
+	Plan                     string               `json:"plan"`
+	Samples                  int                  `json:"samples"`
+	USDPerPercent            float64              `json:"usd_per_percent,omitempty"`
+	Models                   []UsageModelStat     `json:"models"`
 }
 
 type quotaCalibrationCache struct {
@@ -49,6 +71,14 @@ func (db *DB) ensureCodexQuotaSchema(ctx context.Context) error {
 			PRIMARY KEY (account_id, observed_at)
 		)`,
 		`CREATE INDEX IF NOT EXISTS codex_weekly_quota_observed ON codex_weekly_quota_observations(observed_at)`,
+		`CREATE TABLE IF NOT EXISTS codex_adaptive_quota (
+			account_id BIGINT PRIMARY KEY, state TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS codex_adaptive_quota_rates (
+			account_id BIGINT NOT NULL, generation BIGINT NOT NULL,
+			effective_at TIMESTAMPTZ NOT NULL, usd_per_percent DOUBLE PRECISION NOT NULL,
+			PRIMARY KEY (account_id,generation,effective_at)
+		)`,
 	} {
 		if _, err := db.conn.ExecContext(ctx, query); err != nil {
 			return err
@@ -292,19 +322,34 @@ func (db *DB) codexQuotaCalibrations(ctx context.Context, now time.Time) (map[st
 		anchorIndex = index
 	}
 	plans := make(map[string]UsageQuotaPlan, len(samples))
+	sharedPlan := localUsageQuotaPlan()
+	multiplier, err := strconv.ParseFloat(strings.TrimSpace(os.Getenv("CODEX_SHARED_QUOTA_ESTIMATE_MULTIPLIER")), 64)
+	if err != nil || multiplier <= 0 || math.IsNaN(multiplier) || math.IsInf(multiplier, 0) {
+		multiplier = 1
+	}
 	for plan, planSamples := range samples {
-		plans[plan] = fitQuotaPlan(plan, planSamples)
+		estimate := fitQuotaPlan(plan, planSamples)
+		if plan == sharedPlan {
+			// The same rate drives aggregated percentages and individual requests.
+			estimate.USDPerPercent /= multiplier
+		}
+		plans[plan] = estimate
 	}
 	cache.plans, cache.until = plans, now.Add(time.Minute)
 	return plans, nil
 }
 
-// Quota percentages follow the same date and dimension filters as the model
-// panel. The fit itself always uses all observed gateway traffic for a plan.
+// The tracked Pro Lite account follows its reset window. Other plans use the
+// selected date range. Dimension filters remain available on both.
 func (db *DB) GetCodexQuotaModelStats(ctx context.Context, start, end time.Time, dim UsageLogFilter) ([]UsageQuotaPlan, error) {
 	now := time.Now()
 	if start.IsZero() {
 		start = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	}
+	// An explicit local-only filter must not surface unrelated gateway plans.
+	localPlan := localUsageQuotaPlan()
+	if dim.onlyLocalUsage() && localPlan == "" {
+		return db.getLocalWeeklyQuotaModelStats(ctx, start, end, dim, now)
 	}
 	plans, err := db.codexQuotaCalibrations(ctx, now)
 	if err != nil {
@@ -344,6 +389,10 @@ func (db *DB) GetCodexQuotaModelStats(ctx context.Context, start, end time.Time,
 		return nil, err
 	}
 
+	_, hasAdaptivePlan := result[adaptiveQuotaPlan]
+	useAdaptiveCycle := hasAdaptivePlan && db.adaptiveQuotaAccount > 0 &&
+		(!dim.onlyLocalUsage() || db.adaptiveQuotaLocal) && (dim.AccountID == nil || *dim.AccountID == db.adaptiveQuotaAccount)
+
 	hasRate := false
 	for _, plan := range plans {
 		if plan.USDPerPercent > 0 {
@@ -351,15 +400,24 @@ func (db *DB) GetCodexQuotaModelStats(ctx context.Context, start, end time.Time,
 			break
 		}
 	}
-	if hasRate {
+	if hasRate || db.adaptiveQuotaAccount > 0 {
 		where, args := db.usageSpanWhere("u.created_at", usageTimeSpan{start, end}, nil)
+		if useAdaptiveCycle {
+			where += " AND u.quota_plan <> 'prolite'"
+		}
 		where, args = usageStatsFilterWhere(where+` AND u.quota_plan <> '' AND u.status_code <> 499
 			AND TRIM(COALESCE(u.internal_reason, '')) = ''`, args, UpstreamChannelCodex, dim)
 		rows, err := db.conn.QueryContext(ctx, `
-			SELECT u.quota_plan, COALESCE(NULLIF(u.effective_model, ''), NULLIF(u.model, ''), 'unknown'),
-			       COALESCE(SUM(u.account_billed), 0), COUNT(*), COALESCE(SUM(u.total_tokens), 0),
-			       COALESCE(SUM(CASE WHEN u.status_code >= 400 THEN 1 ELSE 0 END), 0)
-			FROM usage_logs u WHERE `+where+` GROUP BY 1, 2`, args...)
+			SELECT quota_plan, model, SUM(cost), COUNT(*), COALESCE(SUM(total_tokens), 0),
+			       SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END),
+			       SUM(CASE WHEN adaptive_rate=0 THEN cost ELSE 0 END),
+			       COALESCE(SUM(cost/NULLIF(adaptive_rate,0)),0)
+			FROM (
+				SELECT u.quota_plan, COALESCE(NULLIF(u.effective_model, ''), NULLIF(u.model, ''), 'unknown') AS model,
+				       COALESCE(u.account_billed,0) AS cost, u.total_tokens, u.status_code,
+				       `+db.adaptiveQuotaRateSQL()+` AS adaptive_rate
+				FROM usage_logs u WHERE `+where+`
+			) usage GROUP BY 1, 2`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -367,7 +425,8 @@ func (db *DB) GetCodexQuotaModelStats(ctx context.Context, start, end time.Time,
 		for rows.Next() {
 			var plan string
 			var item UsageModelStat
-			if err := rows.Scan(&plan, &item.Model, &item.AccountBilled, &item.Requests, &item.Tokens, &item.ErrorCount); err != nil {
+			var fallbackCost float64
+			if err := rows.Scan(&plan, &item.Model, &item.AccountBilled, &item.Requests, &item.Tokens, &item.ErrorCount, &fallbackCost, &item.QuotaPercent); err != nil {
 				return nil, err
 			}
 			group, ok := result[plan]
@@ -376,8 +435,10 @@ func (db *DB) GetCodexQuotaModelStats(ctx context.Context, start, end time.Time,
 				group.Plan = plan
 				group.Models = []UsageModelStat{}
 			}
-			if group.USDPerPercent > 0 && item.AccountBilled > 0 {
-				item.QuotaPercent = item.AccountBilled / group.USDPerPercent
+			if group.USDPerPercent > 0 {
+				item.QuotaPercent += fallbackCost / group.USDPerPercent
+			}
+			if item.QuotaPercent > 0 {
 				group.Models = append(group.Models, item)
 			}
 			result[plan] = group
@@ -385,6 +446,32 @@ func (db *DB) GetCodexQuotaModelStats(ctx context.Context, start, end time.Time,
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
+	}
+	if localPlan != "" {
+		if dim.onlyLocalUsage() {
+			for key, group := range result {
+				if len(group.Models) == 0 && key != localPlan {
+					delete(result, key)
+				}
+			}
+		}
+		if rate := plans[localPlan]; rate.USDPerPercent > 0 && !(useAdaptiveCycle && localPlan == adaptiveQuotaPlan) {
+			group := result[localPlan]
+			group.Plan, group.USDPerPercent, group.Samples = localPlan, rate.USDPerPercent, rate.Samples
+			if err := db.addLocalUsageToQuotaPlan(ctx, start, end, dim, &group); err != nil {
+				return nil, err
+			}
+			if len(group.Models) > 0 || dim.onlyLocalUsage() {
+				result[localPlan] = group
+			}
+		}
+	}
+	if useAdaptiveCycle {
+		group := result[adaptiveQuotaPlan]
+		if err := db.adaptiveQuotaCycleModels(ctx, now, dim, &group); err != nil {
+			return nil, err
+		}
+		result[adaptiveQuotaPlan] = group
 	}
 	out := make([]UsageQuotaPlan, 0, len(result))
 	for _, group := range result {
@@ -398,5 +485,12 @@ func (db *DB) GetCodexQuotaModelStats(ctx context.Context, start, end time.Time,
 		out = append(out, group)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Plan < out[j].Plan })
-	return out, nil
+	if localPlan != "" {
+		return out, nil
+	}
+	localPlans, err := db.getLocalWeeklyQuotaModelStats(ctx, start, end, dim, now)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, localPlans...), nil
 }

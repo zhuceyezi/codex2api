@@ -6,10 +6,12 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/toolcall"
 	"github.com/codex2api/security"
 	"github.com/tidwall/gjson"
 )
@@ -153,6 +155,7 @@ func (p *pendingProgress) observe(ctx context.Context, raw []byte) {
 	if p.closed {
 		return
 	}
+	p.input.ToolCall = p.input.ToolCall || toolcall.InResponse(root)
 	firstTokenWasUnknown := p.input.FirstTokenMs == 0
 	kind := root.Get("type").String()
 	output, reasoning := "", ""
@@ -345,12 +348,22 @@ type pendingProgressBody struct {
 	line     []byte
 	data     []byte
 	dropping bool
+	jsonBody bool
 }
 
 func (b *pendingProgressBody) Read(dst []byte) (int, error) {
 	n, err := b.ReadCloser.Read(dst)
 	if n > 0 {
-		b.feed(dst[:n])
+		if b.jsonBody {
+			if !b.dropping && len(b.data)+n <= 1<<20 {
+				b.data = append(b.data, dst[:n]...)
+			} else {
+				b.data = nil
+				b.dropping = true
+			}
+		} else {
+			b.feed(dst[:n])
+		}
 	}
 	if err == io.EOF {
 		b.flush()
@@ -412,12 +425,14 @@ func (b *pendingProgressBody) flush() {
 	}
 }
 
-func observePendingResponse(ctx context.Context, respBody io.ReadCloser) io.ReadCloser {
+func observePendingResponse(ctx context.Context, respBody io.ReadCloser, contentType string) io.ReadCloser {
 	p := progressFromContext(ctx)
 	if p == nil || respBody == nil {
 		return respBody
 	}
-	return &pendingProgressBody{ReadCloser: respBody, ctx: ctx, p: p}
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	jsonBody := strings.EqualFold(strings.TrimSpace(mediaType), "application/json")
+	return &pendingProgressBody{ReadCloser: respBody, ctx: ctx, p: p, jsonBody: jsonBody}
 }
 
 func firstPendingString(root gjson.Result, paths ...string) string {

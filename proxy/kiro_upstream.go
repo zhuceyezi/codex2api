@@ -109,7 +109,12 @@ func kiroCLIBody(payload []byte) []byte {
 // ExecuteKiroMessagesRequest 把 Anthropic Messages 请求发给 Kiro。成功时返回 Anthropic SSE
 // （stream=true）或 Anthropic JSON；上游错误按语义映射状态码并保留原始错误体，
 // 供 applyKiroCooldown 判定冷却。
-func ExecuteKiroMessagesRequest(ctx context.Context, account *auth.Account, body []byte, proxyOverride string) (*http.Response, error) {
+func ExecuteKiroMessagesRequest(ctx context.Context, account *auth.Account, body []byte, proxyOverride string) (response *http.Response, err error) {
+	defer func() {
+		if response != nil {
+			response.Body = observePendingResponse(ctx, response.Body, response.Header.Get("Content-Type"))
+		}
+	}()
 	inbound, err := parseKiroInboundRequest(body)
 	if err != nil {
 		return nil, ErrBadRequest(err.Error())

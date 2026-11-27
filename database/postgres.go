@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/codex2api/internal/liveupdates"
+	"github.com/codex2api/internal/localusage"
 	"github.com/codex2api/internal/openaiidentity"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -243,6 +244,8 @@ type DB struct {
 	// 查询发现用量小时汇总落后于明细时通知维护协程修复，容量 1，重复通知合并。
 	usageHourlyRepairNotify chan struct{}
 	quotaCalibration        quotaCalibrationCache
+	adaptiveQuotaAccount    int64
+	adaptiveQuotaLocal      bool
 	quotaObservationsQueue  chan quotaObservation
 
 	// 配了 scope 累计额度的 API Key 集合（issue #439 v2）。落库热路径靠它跳过
@@ -266,7 +269,7 @@ const (
 	maxUsageLogFlushIntervalSeconds     = 300
 
 	postgresMaxBindParams       = 65535
-	usageLogInsertColumnCount   = 74
+	usageLogInsertColumnCount   = 75
 	maxUsageLogInsertRowsPerSQL = 890 // batchInsertLogs also enforces the bind limit
 
 	// usageLogBufferHardLimit 内存缓冲的硬上限。PG 长时间不可用时（维护、主从切换、
@@ -358,6 +361,7 @@ type usageLogEntry struct {
 	Stream                   bool
 	Compact                  bool
 	HasCompactionHistory     bool
+	ToolCall                 bool
 	Ultra                    bool
 	ViaWebsocket             bool
 	CachedTokens             int
@@ -545,14 +549,24 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 		return nil, fmt.Errorf("初始化共享运行态作用域失败: %w", err)
 	}
 	// 用量小时汇总要在写入协程启动前定好回填边界：此后落库的日志由写入事务维护。
+	if err := db.ensureCodexQuotaSchema(ctx); err != nil {
+		return nil, fmt.Errorf("initialize weekly quota observations: %w", err)
+	}
 	if !fromSchemaTemplate {
-		if err := db.ensureCodexQuotaSchema(ctx); err != nil {
-			return nil, fmt.Errorf("initialize weekly quota observations: %w", err)
-		}
 		if err := db.ensureUsageHourlySchema(ctx); err != nil {
 			return nil, fmt.Errorf("初始化用量小时汇总表失败: %w", err)
 		}
 	}
+	if err := db.ensureLocalWeeklyQuotaSchema(ctx); err != nil {
+		return nil, fmt.Errorf("initialize local Codex weekly quota observations: %w", err)
+	}
+	if err := db.ensureLocalUsageRequestMetadataSchema(ctx); err != nil {
+		return nil, fmt.Errorf("initialize local Codex request metadata: %w", err)
+	}
+	if err := db.EnsureConversationSchema(ctx); err != nil {
+		return nil, fmt.Errorf("initialize request conversations: %w", err)
+	}
+
 	usageHourlyBackfill, err := db.initUsageHourlyRollup(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("初始化用量小时汇总失败: %w", err)
@@ -561,6 +575,7 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 	db.startLogFlusher()
 	db.startUsageHourlyMaintainer(usageHourlyBackfill)
 	db.startCodexQuotaRecorder()
+	db.startAdaptiveCodexQuota()
 
 	baselineInsert := `
 		INSERT INTO usage_stats_baseline (id) VALUES (1) ON CONFLICT DO NOTHING
@@ -1249,6 +1264,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	CREATE INDEX IF NOT EXISTS idx_accounts_updated_id ON accounts(updated_at, id);
 
 
+	CREATE TABLE IF NOT EXISTS local_usage_report_ids (id TEXT PRIMARY KEY);
 	CREATE TABLE IF NOT EXISTS usage_logs (
 		id             SERIAL PRIMARY KEY,
 		account_id     INT DEFAULT 0,
@@ -1287,6 +1303,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS stream BOOLEAN DEFAULT false;
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS compact BOOLEAN DEFAULT false;
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS has_compaction_history BOOLEAN DEFAULT false;
+	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS tool_call BOOLEAN NOT NULL DEFAULT false;
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS ultra BOOLEAN DEFAULT false;
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS cached_tokens INT DEFAULT 0;
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS cache_write_5m_tokens INT DEFAULT 0;
@@ -4365,11 +4382,17 @@ func (db *DB) RebindAccountProxyURLs(ctx context.Context, oldURL, newURL string)
 
 // UsageLog 请求日志行
 type UsageLog struct {
-	ReasoningTokensKnown bool      `json:"reasoning_tokens_known,omitempty"`
-	ProgressAvailable    bool      `json:"progress_available,omitempty"`
-	UsageEstimated       bool      `json:"usage_estimated,omitempty"`
-	ProgressUpdatedAt    time.Time `json:"progress_updated_at,omitempty"`
-	TokensPerSecond      float64   `json:"tokens_per_second,omitempty"`
+	QuotaUSDPerPercent    float64                     `json:"quota_usd_per_percent,omitempty"`
+	HasConversation       bool                        `json:"has_conversation,omitempty"`
+	LocalAPIReference     *LocalAPIReference          `json:"local_api_reference,omitempty"`
+	LocalQuotaReference   *LocalQuotaReference        `json:"local_quota_reference,omitempty"`
+	LocalRequestMetadata  *localusage.RequestMetadata `json:"local_request_metadata,omitempty"`
+	CacheWriteInputTokens *int64                      `json:"cache_write_input_tokens,omitempty"`
+	ReasoningTokensKnown  bool                        `json:"reasoning_tokens_known,omitempty"`
+	ProgressAvailable     bool                        `json:"progress_available,omitempty"`
+	UsageEstimated        bool                        `json:"usage_estimated,omitempty"`
+	ProgressUpdatedAt     time.Time                   `json:"progress_updated_at,omitempty"`
+	TokensPerSecond       float64                     `json:"tokens_per_second,omitempty"`
 
 	RequestState string `json:"request_state,omitempty"`
 	UserBilling
@@ -4419,6 +4442,7 @@ type UsageLog struct {
 	Stream                   bool      `json:"stream"`
 	Compact                  bool      `json:"compact"`
 	HasCompactionHistory     bool      `json:"has_compaction_history"`
+	ToolCall                 bool      `json:"tool_call"`
 	Ultra                    bool      `json:"ultra"`
 	ViaWebsocket             bool      `json:"via_websocket"`
 	CachedTokens             int       `json:"cached_tokens"`
@@ -4606,6 +4630,7 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 		Stream:                   log.Stream,
 		Compact:                  log.Compact,
 		HasCompactionHistory:     log.HasCompactionHistory,
+		ToolCall:                 log.ToolCall,
 		Ultra:                    log.Ultra,
 		ViaWebsocket:             log.ViaWebsocket,
 		CachedTokens:             log.CachedTokens,
@@ -4700,6 +4725,7 @@ type UsageLogInput struct {
 	Stream                   bool
 	Compact                  bool
 	HasCompactionHistory     bool
+	ToolCall                 bool
 	Ultra                    bool
 	ViaWebsocket             bool
 	CachedTokens             int
@@ -4737,6 +4763,9 @@ type UsageLogInput struct {
 }
 
 func (l *UsageLog) populateBillingBreakdown() {
+	if l.InboundEndpoint == localusage.Endpoint {
+		return
+	}
 	billingModel := l.EffectiveModel
 	if billingModel == "" {
 		billingModel = l.Model
@@ -5059,6 +5088,21 @@ func (db *DB) insertSQLiteUsageLogBatch(ctx context.Context, batch []usageLogEnt
 
 	// usage_log_mode 只过滤审计行；额度仍按完整 batch 在同一事务内更新。
 	logsToStore := storedUsageLogs(batch)
+	insertedIDs, err := db.insertSQLiteUsageLogRows(ctx, tx, logsToStore)
+	if err != nil {
+		return err
+	}
+
+	if err := db.applyUsageAccounting(ctx, tx, batch, logsToStore, insertedIDs); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交事务: %w", err)
+	}
+	return nil
+}
+
+func (db *DB) insertSQLiteUsageLogRows(ctx context.Context, tx *sql.Tx, logsToStore []usageLogEntry) ([]int64, error) {
 	insertedIDs := make([]int64, 0, len(logsToStore))
 	if len(logsToStore) > 0 {
 		stmt, err := tx.PrepareContext(ctx,
@@ -5067,10 +5111,10 @@ func (db *DB) insertSQLiteUsageLogBatch(ctx context.Context, batch []usageLogEnt
 				  requested_service_tier, actual_service_tier, billing_service_tier,
 				  api_key_id, api_key_name, api_key_masked, image_count, image_width, image_height, image_bytes, image_format, image_size, account_billed, user_billed,
 				  is_retry_attempt, attempt_index, upstream_error_kind, error_message, via_websocket,
-				  client_user_agent, upstream_user_agent, user_agent_overridden, turn_state_overridden, turn_state_rewrite_note, internal_reason, parent_request_id, prompt_policy_incident_id, request_id, upstream_request_id, upstream_proxy_id, upstream_proxy_name, injected_turn_state, upstream_turn_state, user_billing_mode, image_unit_price, billed_image_count, daybreak_program, video_seconds, created_at, quota_plan)
-				 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74)`)
+				  client_user_agent, upstream_user_agent, user_agent_overridden, turn_state_overridden, turn_state_rewrite_note, internal_reason, parent_request_id, prompt_policy_incident_id, request_id, upstream_request_id, upstream_proxy_id, upstream_proxy_name, injected_turn_state, upstream_turn_state, user_billing_mode, image_unit_price, billed_image_count, daybreak_program, video_seconds, created_at, quota_plan, tool_call)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75)`)
 		if err != nil {
-			return fmt.Errorf("准备语句: %w", err)
+			return nil, fmt.Errorf("准备语句: %w", err)
 		}
 		defer stmt.Close()
 
@@ -5080,37 +5124,19 @@ func (db *DB) insertSQLiteUsageLogBatch(ctx context.Context, batch []usageLogEnt
 				e.RequestedServiceTier, e.ActualServiceTier, e.BillingServiceTier,
 				e.APIKeyID, e.APIKeyName, e.APIKeyMasked, e.ImageCount, e.ImageWidth, e.ImageHeight, e.ImageBytes, e.ImageFormat, e.ImageSize, e.AccountBilled, e.UserBilled,
 				e.IsRetryAttempt, e.AttemptIndex, e.UpstreamErrorKind, e.ErrorMessage, e.ViaWebsocket,
-				e.ClientUserAgent, e.UpstreamUserAgent, e.UserAgentOverridden, e.TurnStateOverridden, e.TurnStateRewriteNote, e.InternalReason, e.ParentRequestID, nullablePromptPolicyIncidentID(e.PromptPolicyIncidentID), e.RequestID, e.UpstreamRequestID, e.UpstreamProxyID, e.UpstreamProxyName, e.InjectedTurnState, e.UpstreamTurnState, e.UserBillingMode, e.ImageUnitPrice, e.BilledImageCount, e.DaybreakProgram, e.VideoSeconds, db.usageLogCreatedAtArg(e.CreatedAt), e.QuotaPlan)
+				e.ClientUserAgent, e.UpstreamUserAgent, e.UserAgentOverridden, e.TurnStateOverridden, e.TurnStateRewriteNote, e.InternalReason, e.ParentRequestID, nullablePromptPolicyIncidentID(e.PromptPolicyIncidentID), e.RequestID, e.UpstreamRequestID, e.UpstreamProxyID, e.UpstreamProxyName, e.InjectedTurnState, e.UpstreamTurnState, e.UserBillingMode, e.ImageUnitPrice, e.BilledImageCount, e.DaybreakProgram, e.VideoSeconds, db.usageLogCreatedAtArg(e.CreatedAt), e.QuotaPlan, e.ToolCall)
 			if err != nil {
-				return fmt.Errorf("执行插入: %w", err)
+				return nil, fmt.Errorf("执行插入: %w", err)
 			}
 			id, err := res.LastInsertId()
 			if err != nil {
-				return fmt.Errorf("读取插入 id: %w", err)
+				return nil, fmt.Errorf("读取插入 id: %w", err)
 			}
 			insertedIDs = append(insertedIDs, id)
 		}
 	}
 
-	if err := db.recordUnauditedScopeUsage(ctx, tx, batch); err != nil {
-		return fmt.Errorf("record unaudited scope usage: %w", err)
-	}
-	if err := db.applyAPIKeyScopeCountersWithExec(ctx, tx, batch); err != nil {
-		return fmt.Errorf("更新 scope 累计额度: %w", err)
-	}
-	if err := db.applyAPIKeyQuotaUsageWithExec(ctx, tx, batch); err != nil {
-		return fmt.Errorf("更新 API Key 额度用量: %w", err)
-	}
-	if err := applyUsageStatsRollupWithExec(ctx, tx, logsToStore); err != nil {
-		return fmt.Errorf("更新用量累计汇总: %w", err)
-	}
-	if err := db.applyUsageHourlyRollupWithExec(ctx, tx, insertedIDs); err != nil {
-		return fmt.Errorf("更新用量小时汇总: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("提交事务: %w", err)
-	}
-	return nil
+	return insertedIDs, nil
 }
 
 // batchInsertLogs 使用 PostgreSQL 的批量插入优化。
@@ -5148,6 +5174,16 @@ func (db *DB) batchInsertLogs(ctx context.Context, batch []usageLogEntry) error 
 		}
 		insertedIDs = append(insertedIDs, ids...)
 	}
+	if err := db.applyUsageAccounting(ctx, tx, batch, logsToStore, insertedIDs); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交事务: %w", err)
+	}
+	return nil
+}
+
+func (db *DB) applyUsageAccounting(ctx context.Context, tx *sql.Tx, batch, logsToStore []usageLogEntry, insertedIDs []int64) error {
 	if err := db.recordUnauditedScopeUsage(ctx, tx, batch); err != nil {
 		return fmt.Errorf("record unaudited scope usage: %w", err)
 	}
@@ -5155,16 +5191,13 @@ func (db *DB) batchInsertLogs(ctx context.Context, batch []usageLogEntry) error 
 		return fmt.Errorf("更新 scope 累计额度: %w", err)
 	}
 	if err := db.applyAPIKeyQuotaUsageWithExec(ctx, tx, batch); err != nil {
-		return err
+		return fmt.Errorf("更新 API Key 额度用量: %w", err)
 	}
 	if err := applyUsageStatsRollupWithExec(ctx, tx, logsToStore); err != nil {
 		return fmt.Errorf("更新用量累计汇总: %w", err)
 	}
 	if err := db.applyUsageHourlyRollupWithExec(ctx, tx, insertedIDs); err != nil {
 		return fmt.Errorf("更新用量小时汇总: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("提交事务: %w", err)
 	}
 	return nil
 }
@@ -5191,7 +5224,7 @@ func (db *DB) batchInsertLogsChunk(ctx context.Context, tx *sql.Tx, batch []usag
 			e.RequestedServiceTier, e.ActualServiceTier, e.BillingServiceTier,
 			e.APIKeyID, e.APIKeyName, e.APIKeyMasked, e.ImageCount, e.ImageWidth, e.ImageHeight, e.ImageBytes, e.ImageFormat, e.ImageSize, e.AccountBilled, e.UserBilled,
 			e.IsRetryAttempt, e.AttemptIndex, e.UpstreamErrorKind, e.ErrorMessage, e.ViaWebsocket,
-			e.ClientUserAgent, e.UpstreamUserAgent, e.UserAgentOverridden, e.TurnStateOverridden, e.TurnStateRewriteNote, e.InternalReason, e.ParentRequestID, nullablePromptPolicyIncidentID(e.PromptPolicyIncidentID), e.RequestID, e.UpstreamRequestID, e.UpstreamProxyID, e.UpstreamProxyName, e.InjectedTurnState, e.UpstreamTurnState, e.UserBillingMode, e.ImageUnitPrice, e.BilledImageCount, e.DaybreakProgram, e.VideoSeconds, db.usageLogCreatedAtArg(e.CreatedAt), e.QuotaPlan)
+			e.ClientUserAgent, e.UpstreamUserAgent, e.UserAgentOverridden, e.TurnStateOverridden, e.TurnStateRewriteNote, e.InternalReason, e.ParentRequestID, nullablePromptPolicyIncidentID(e.PromptPolicyIncidentID), e.RequestID, e.UpstreamRequestID, e.UpstreamProxyID, e.UpstreamProxyName, e.InjectedTurnState, e.UpstreamTurnState, e.UserBillingMode, e.ImageUnitPrice, e.BilledImageCount, e.DaybreakProgram, e.VideoSeconds, db.usageLogCreatedAtArg(e.CreatedAt), e.QuotaPlan, e.ToolCall)
 		argIdx += usageLogInsertColumnCount
 	}
 
@@ -5200,7 +5233,7 @@ func (db *DB) batchInsertLogsChunk(ctx context.Context, tx *sql.Tx, batch []usag
 		requested_service_tier, actual_service_tier, billing_service_tier,
 		api_key_id, api_key_name, api_key_masked, image_count, image_width, image_height, image_bytes, image_format, image_size, account_billed, user_billed,
 		is_retry_attempt, attempt_index, upstream_error_kind, error_message, via_websocket,
-		client_user_agent, upstream_user_agent, user_agent_overridden, turn_state_overridden, turn_state_rewrite_note, internal_reason, parent_request_id, prompt_policy_incident_id, request_id, upstream_request_id, upstream_proxy_id, upstream_proxy_name, injected_turn_state, upstream_turn_state, user_billing_mode, image_unit_price, billed_image_count, daybreak_program, video_seconds, created_at, quota_plan)
+		client_user_agent, upstream_user_agent, user_agent_overridden, turn_state_overridden, turn_state_rewrite_note, internal_reason, parent_request_id, prompt_policy_incident_id, request_id, upstream_request_id, upstream_proxy_id, upstream_proxy_name, injected_turn_state, upstream_turn_state, user_billing_mode, image_unit_price, billed_image_count, daybreak_program, video_seconds, created_at, quota_plan, tool_call)
 		VALUES %s
 		RETURNING id`, strings.Join(valueStrings, ","))
 
@@ -5842,7 +5875,7 @@ func (db *DB) ListRecentUsageLogs(ctx context.Context, limit int) ([]*UsageLog, 
 	query := `SELECT u.id, u.account_id, COALESCE(u.client_ip, ''), u.endpoint, u.model, COALESCE(u.effective_model, ''), COALESCE(u.upstream_response_model, ''), u.upstream_model_mismatch, u.prompt_tokens, u.completion_tokens, u.total_tokens, u.status_code, u.duration_ms,
 	            COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0), COALESCE(u.reasoning_tokens, 0),
 	            COALESCE(u.first_token_ms, 0), COALESCE(u.ws_acquire_ms, 0), COALESCE(u.reasoning_effort, ''), COALESCE(u.effective_reasoning_effort, ''), COALESCE(u.inbound_endpoint, ''),
-	            COALESCE(u.upstream_endpoint, ''), COALESCE(u.stream, false), COALESCE(u.compact, false), COALESCE(u.has_compaction_history, false), COALESCE(u.ultra, false), COALESCE(u.via_websocket, false), COALESCE(u.cached_tokens, 0), COALESCE(u.image_input_tokens, 0), COALESCE(u.image_output_tokens, 0), COALESCE(u.cached_image_input_tokens, 0), COALESCE(u.cache_write_5m_tokens, 0), COALESCE(u.cache_write_1h_tokens, 0), COALESCE(u.service_tier, ''),
+	            COALESCE(u.upstream_endpoint, ''), COALESCE(u.stream, false), COALESCE(u.compact, false), COALESCE(u.has_compaction_history, false), u.tool_call, COALESCE(u.ultra, false), COALESCE(u.via_websocket, false), COALESCE(u.cached_tokens, 0), COALESCE(u.image_input_tokens, 0), COALESCE(u.image_output_tokens, 0), COALESCE(u.cached_image_input_tokens, 0), COALESCE(u.cache_write_5m_tokens, 0), COALESCE(u.cache_write_1h_tokens, 0), COALESCE(u.service_tier, ''),
 	            COALESCE(u.requested_service_tier, ''), COALESCE(u.actual_service_tier, ''), COALESCE(u.billing_service_tier, ''),
 	            COALESCE(u.api_key_id, 0), COALESCE(u.api_key_name, ''), COALESCE(u.api_key_masked, ''),
 	            COALESCE(u.image_count, 0), COALESCE(u.image_width, 0), COALESCE(u.image_height, 0), COALESCE(u.image_bytes, 0),
@@ -5855,7 +5888,7 @@ func (db *DB) ListRecentUsageLogs(ctx context.Context, limit int) ([]*UsageLog, 
 	           FROM usage_logs u
 	           LEFT JOIN accounts a ON u.account_id = a.id
 	           WHERE u.status_code <> 499
-	           ORDER BY u.id DESC LIMIT $1`
+	           ORDER BY u.created_at DESC, u.id DESC LIMIT $1`
 	rows, err := db.conn.QueryContext(ctx, query, limit)
 	if err != nil {
 		return nil, err
@@ -5870,7 +5903,7 @@ func (db *DB) ListRecentUsageLogs(ctx context.Context, limit int) ([]*UsageLog, 
 		var nullUpstreamResponseModel sql.NullString
 		var nullUpstreamModelMismatch sql.NullBool
 		if err := rows.Scan(&l.ID, &l.AccountID, &l.ClientIP, &l.Endpoint, &l.Model, &l.EffectiveModel, &nullUpstreamResponseModel, &nullUpstreamModelMismatch, &l.PromptTokens, &l.CompletionTokens, &l.TotalTokens, &l.StatusCode, &l.DurationMs,
-			&l.InputTokens, &l.OutputTokens, &l.ReasoningTokens, &l.FirstTokenMs, &l.WsAcquireMs, &l.ReasoningEffort, &l.EffectiveReasoningEffort, &l.InboundEndpoint, &l.UpstreamEndpoint, &l.Stream, &l.Compact, &l.HasCompactionHistory, &l.Ultra, &l.ViaWebsocket, &l.CachedTokens, &l.ImageInputTokens, &l.ImageOutputTokens, &l.CachedImageInputTokens, &l.CacheWrite5mTokens, &l.CacheWrite1hTokens, &l.ServiceTier,
+			&l.InputTokens, &l.OutputTokens, &l.ReasoningTokens, &l.FirstTokenMs, &l.WsAcquireMs, &l.ReasoningEffort, &l.EffectiveReasoningEffort, &l.InboundEndpoint, &l.UpstreamEndpoint, &l.Stream, &l.Compact, &l.HasCompactionHistory, &l.ToolCall, &l.Ultra, &l.ViaWebsocket, &l.CachedTokens, &l.ImageInputTokens, &l.ImageOutputTokens, &l.CachedImageInputTokens, &l.CacheWrite5mTokens, &l.CacheWrite1hTokens, &l.ServiceTier,
 			&l.RequestedServiceTier, &l.ActualServiceTier, &l.BillingServiceTier,
 			&l.APIKeyID, &l.APIKeyName, &l.APIKeyMasked, &l.ImageCount, &l.ImageWidth, &l.ImageHeight, &l.ImageBytes, &l.ImageFormat, &l.ImageSize, &l.AccountBilled, &l.UserBilled, &l.UserBillingMode, &l.ImageUnitPrice, &l.BilledImageCount, &l.VideoSeconds,
 			&l.IsRetryAttempt, &l.AttemptIndex, &l.UpstreamErrorKind, &l.ErrorMessage, &l.ClientUserAgent, &l.UpstreamUserAgent, &l.UserAgentOverridden, &l.TurnStateOverridden, &l.TurnStateRewriteNote, &l.Channel,
@@ -6332,7 +6365,7 @@ func (db *DB) ListUsageLogsByTimeRange(ctx context.Context, start, end time.Time
 	query := `SELECT u.id, u.account_id, COALESCE(u.client_ip, ''), u.endpoint, u.model, COALESCE(u.effective_model, ''), COALESCE(u.upstream_response_model, ''), u.upstream_model_mismatch, u.prompt_tokens, u.completion_tokens, u.total_tokens, u.status_code, u.duration_ms,
 	            COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0), COALESCE(u.reasoning_tokens, 0),
 	            COALESCE(u.first_token_ms, 0), COALESCE(u.ws_acquire_ms, 0), COALESCE(u.reasoning_effort, ''), COALESCE(u.effective_reasoning_effort, ''), COALESCE(u.inbound_endpoint, ''),
-	            COALESCE(u.upstream_endpoint, ''), COALESCE(u.stream, false), COALESCE(u.compact, false), COALESCE(u.has_compaction_history, false), COALESCE(u.ultra, false), COALESCE(u.via_websocket, false), COALESCE(u.cached_tokens, 0), COALESCE(u.image_input_tokens, 0), COALESCE(u.image_output_tokens, 0), COALESCE(u.cached_image_input_tokens, 0), COALESCE(u.cache_write_5m_tokens, 0), COALESCE(u.cache_write_1h_tokens, 0), COALESCE(u.service_tier, ''),
+	            COALESCE(u.upstream_endpoint, ''), COALESCE(u.stream, false), COALESCE(u.compact, false), COALESCE(u.has_compaction_history, false), u.tool_call, COALESCE(u.ultra, false), COALESCE(u.via_websocket, false), COALESCE(u.cached_tokens, 0), COALESCE(u.image_input_tokens, 0), COALESCE(u.image_output_tokens, 0), COALESCE(u.cached_image_input_tokens, 0), COALESCE(u.cache_write_5m_tokens, 0), COALESCE(u.cache_write_1h_tokens, 0), COALESCE(u.service_tier, ''),
 	            COALESCE(u.requested_service_tier, ''), COALESCE(u.actual_service_tier, ''), COALESCE(u.billing_service_tier, ''),
 	            COALESCE(u.api_key_id, 0), COALESCE(u.api_key_name, ''), COALESCE(u.api_key_masked, ''),
 	            COALESCE(u.image_count, 0), COALESCE(u.image_width, 0), COALESCE(u.image_height, 0), COALESCE(u.image_bytes, 0),
@@ -6361,7 +6394,7 @@ func (db *DB) ListUsageLogsByTimeRange(ctx context.Context, start, end time.Time
 		var nullUpstreamResponseModel sql.NullString
 		var nullUpstreamModelMismatch sql.NullBool
 		if err := rows.Scan(&l.ID, &l.AccountID, &l.ClientIP, &l.Endpoint, &l.Model, &l.EffectiveModel, &nullUpstreamResponseModel, &nullUpstreamModelMismatch, &l.PromptTokens, &l.CompletionTokens, &l.TotalTokens, &l.StatusCode, &l.DurationMs,
-			&l.InputTokens, &l.OutputTokens, &l.ReasoningTokens, &l.FirstTokenMs, &l.WsAcquireMs, &l.ReasoningEffort, &l.EffectiveReasoningEffort, &l.InboundEndpoint, &l.UpstreamEndpoint, &l.Stream, &l.Compact, &l.HasCompactionHistory, &l.Ultra, &l.ViaWebsocket, &l.CachedTokens, &l.ImageInputTokens, &l.ImageOutputTokens, &l.CachedImageInputTokens, &l.CacheWrite5mTokens, &l.CacheWrite1hTokens, &l.ServiceTier,
+			&l.InputTokens, &l.OutputTokens, &l.ReasoningTokens, &l.FirstTokenMs, &l.WsAcquireMs, &l.ReasoningEffort, &l.EffectiveReasoningEffort, &l.InboundEndpoint, &l.UpstreamEndpoint, &l.Stream, &l.Compact, &l.HasCompactionHistory, &l.ToolCall, &l.Ultra, &l.ViaWebsocket, &l.CachedTokens, &l.ImageInputTokens, &l.ImageOutputTokens, &l.CachedImageInputTokens, &l.CacheWrite5mTokens, &l.CacheWrite1hTokens, &l.ServiceTier,
 			&l.RequestedServiceTier, &l.ActualServiceTier, &l.BillingServiceTier,
 			&l.APIKeyID, &l.APIKeyName, &l.APIKeyMasked, &l.ImageCount, &l.ImageWidth, &l.ImageHeight, &l.ImageBytes, &l.ImageFormat, &l.ImageSize, &l.AccountBilled, &l.UserBilled, &l.UserBillingMode, &l.ImageUnitPrice, &l.BilledImageCount, &l.VideoSeconds,
 			&l.IsRetryAttempt, &l.AttemptIndex, &l.UpstreamErrorKind, &l.ErrorMessage, &l.ClientUserAgent, &l.UpstreamUserAgent, &l.UserAgentOverridden, &l.TurnStateOverridden, &l.TurnStateRewriteNote, &l.Channel,
@@ -6402,6 +6435,10 @@ type UsageLogFilter struct {
 	Email                 string // LIKE 模糊匹配
 	Model                 string // 精确匹配
 	Endpoint              string // 精确匹配 inbound_endpoint
+	Endpoints             []string
+	Types                 []string
+	ExcludeToolCalls      bool
+	NoMatches             bool
 	APIKeyID              *int64 // nil=全部
 	AccountID             *int64 // nil=全部
 	FastOnly              *bool  // nil=全部, true=仅fast, false=仅非fast
@@ -6413,6 +6450,7 @@ type UsageLogFilter struct {
 	StatusCode            int
 	StatusFamily          string
 	ErrorKind             string
+	ErrorKinds            []string
 	Query                 string
 	Channel               string // 上游渠道（codex/grok），空=全部
 	RetryOnly             *bool  // nil=全部, true=仅重试请求, false=仅首次请求
@@ -6429,6 +6467,7 @@ type UsageLogFilter struct {
 func (f UsageLogFilter) HasDimensionFilter() bool {
 	return f.Email != "" || f.RequestID != "" || f.UpstreamRequestID != "" ||
 		f.Model != "" || f.Endpoint != "" || f.APIKeyID != nil || f.AccountID != nil ||
+		len(f.Endpoints) != 0 || len(f.Types) != 0 || f.ExcludeToolCalls || f.NoMatches ||
 		f.FastOnly != nil || f.StreamOnly != nil || f.CompactOnly != nil ||
 		f.CompactionHistoryOnly != nil || f.RetryOnly != nil || f.ViaWebsocketOnly != nil ||
 		f.UltraOnly != nil || f.UpstreamModelMismatchOnly != nil || f.Query != ""
@@ -6469,6 +6508,18 @@ func (f UsageLogFilter) DimensionKey() string {
 	writeStr("urid", f.UpstreamRequestID)
 	writeStr("model", f.Model)
 	writeStr("endpoint", f.Endpoint)
+	for _, endpoint := range f.Endpoints {
+		writeStr("endpoint", strconv.Quote(endpoint))
+	}
+	for _, kind := range f.Types {
+		writeStr("type", kind)
+	}
+	if f.ExcludeToolCalls {
+		writeStr("excludeToolCalls", "true")
+	}
+	if f.NoMatches {
+		writeStr("noMatches", "true")
+	}
 	writeInt("key", f.APIKeyID)
 	writeInt("acct", f.AccountID)
 	writeBool("fast", f.FastOnly)
@@ -6519,8 +6570,23 @@ func usageLogDimensionWhere(f UsageLogFilter, nextIdx int) ([]string, []interfac
 		parts = append(parts, fmt.Sprintf(`(u.model = %s OR COALESCE(u.effective_model, '') = %s)`, p, p))
 	}
 	if f.Endpoint != "" {
-		p := addArg(f.Endpoint)
-		parts = append(parts, fmt.Sprintf(`u.inbound_endpoint = %s`, p))
+		parts = append(parts, "u.inbound_endpoint = "+addArg(f.Endpoint))
+	}
+	if len(f.Endpoints) > 0 {
+		placeholders := make([]string, 0, len(f.Endpoints))
+		for _, endpoint := range f.Endpoints {
+			placeholders = append(placeholders, addArg(endpoint))
+		}
+		parts = append(parts, "u.inbound_endpoint IN ("+strings.Join(placeholders, ", ")+")")
+	}
+	if len(f.Types) > 0 {
+		parts = append(parts, usageTypeWhere(f.Types))
+	}
+	if f.ExcludeToolCalls {
+		parts = append(parts, "NOT u.tool_call")
+	}
+	if f.NoMatches {
+		parts = append(parts, "1 = 0")
 	}
 	if f.APIKeyID != nil {
 		p := addArg(*f.APIKeyID)
@@ -6641,6 +6707,13 @@ func buildUsageLogFilterWhere(timeWhere string, args []interface{}, f UsageLogFi
 		p := addArg(f.ErrorKind)
 		parts = append(parts, fmt.Sprintf(`COALESCE(u.upstream_error_kind, '') = %s`, p))
 	}
+	if len(f.ErrorKinds) > 0 {
+		placeholders := make([]string, 0, len(f.ErrorKinds))
+		for _, kind := range f.ErrorKinds {
+			placeholders = append(placeholders, addArg(kind))
+		}
+		parts = append(parts, "COALESCE(u.upstream_error_kind, '') IN ("+strings.Join(placeholders, ", ")+")")
+	}
 	if channel := strings.TrimSpace(f.Channel); channel != "" {
 		p := addArg(channel)
 		parts = append(parts, fmt.Sprintf(`COALESCE(u.channel, '') = %s`, p))
@@ -6665,7 +6738,7 @@ type UsageErrorSummary struct {
 // 整点小时读汇总、零头扫明细;否则返回不读汇总的方案,调用方照旧整段扫明细。
 // 请求日志的区间是闭区间 [Start, End],拆分前把 End 换成等价的开区间上界。
 func (db *DB) usageLogFilterRollupPlan(ctx context.Context, f UsageLogFilter) usageHourlyPlan {
-	if !usageStatsRollupServable(f) || strings.TrimSpace(f.ErrorKind) != "" || f.Start.IsZero() || f.End.IsZero() {
+	if !usageStatsRollupServable(f) || strings.TrimSpace(f.ErrorKind) != "" || len(f.ErrorKinds) > 0 || f.Start.IsZero() || f.End.IsZero() {
 		return usageHourlyPlan{}
 	}
 	end := f.End.Truncate(time.Microsecond).Add(time.Microsecond)
@@ -6837,7 +6910,7 @@ func (db *DB) ListUsageLogsByTimeRangePaged(ctx context.Context, f UsageLogFilte
 	query := `SELECT u.id, u.account_id, COALESCE(u.client_ip, ''), u.endpoint, u.model, COALESCE(u.effective_model, ''), COALESCE(u.upstream_response_model, ''), u.upstream_model_mismatch, u.prompt_tokens, u.completion_tokens, u.total_tokens, u.status_code, u.duration_ms,
 	            COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0), COALESCE(u.reasoning_tokens, 0),
 	            COALESCE(u.first_token_ms, 0), COALESCE(u.ws_acquire_ms, 0), COALESCE(u.reasoning_effort, ''), COALESCE(u.effective_reasoning_effort, ''), COALESCE(u.inbound_endpoint, ''),
-	            COALESCE(u.upstream_endpoint, ''), COALESCE(u.stream, false), COALESCE(u.compact, false), COALESCE(u.has_compaction_history, false), COALESCE(u.ultra, false), COALESCE(u.via_websocket, false), COALESCE(u.cached_tokens, 0), COALESCE(u.image_input_tokens, 0), COALESCE(u.image_output_tokens, 0), COALESCE(u.cached_image_input_tokens, 0), COALESCE(u.cache_write_5m_tokens, 0), COALESCE(u.cache_write_1h_tokens, 0), COALESCE(u.service_tier, ''),
+	            COALESCE(u.upstream_endpoint, ''), COALESCE(u.stream, false), COALESCE(u.compact, false), COALESCE(u.has_compaction_history, false), u.tool_call, COALESCE(u.ultra, false), COALESCE(u.via_websocket, false), COALESCE(u.cached_tokens, 0), COALESCE(u.image_input_tokens, 0), COALESCE(u.image_output_tokens, 0), COALESCE(u.cached_image_input_tokens, 0), COALESCE(u.cache_write_5m_tokens, 0), COALESCE(u.cache_write_1h_tokens, 0), COALESCE(u.service_tier, ''),
 	            COALESCE(u.requested_service_tier, ''), COALESCE(u.actual_service_tier, ''), COALESCE(u.billing_service_tier, ''),
 	            COALESCE(u.api_key_id, 0), COALESCE(u.api_key_name, ''), COALESCE(u.api_key_masked, ''),
 	            COALESCE(u.image_count, 0), COALESCE(u.image_width, 0), COALESCE(u.image_height, 0), COALESCE(u.image_bytes, 0),
@@ -6846,10 +6919,16 @@ func (db *DB) ListUsageLogsByTimeRangePaged(ctx context.Context, f UsageLogFilte
 			            COALESCE(u.is_retry_attempt, false), COALESCE(u.attempt_index, 0), COALESCE(u.upstream_error_kind, ''), COALESCE(u.error_message, ''),
 			            COALESCE(u.client_user_agent, ''), COALESCE(u.upstream_user_agent, ''), COALESCE(u.user_agent_overridden, false), COALESCE(u.turn_state_overridden, false), COALESCE(u.turn_state_rewrite_note, ''), COALESCE(u.channel, ''), COALESCE(u.quota_plan, ''),
 			            COALESCE(u.internal_reason, ''), COALESCE(u.parent_request_id, ''), COALESCE(u.prompt_policy_incident_id, ''), COALESCE(u.request_id, ''), COALESCE(u.upstream_request_id, ''), COALESCE(u.upstream_proxy_id, 0), COALESCE(u.upstream_proxy_name, ''), COALESCE(u.injected_turn_state, ''), COALESCE(u.upstream_turn_state, ''), COALESCE(u.daybreak_program, ''),
-			            COALESCE(CAST(a.credentials AS TEXT), '{}'), COALESCE(a.name, ''), u.created_at
+			            COALESCE(CAST(a.credentials AS TEXT), '{}'), COALESCE(a.name, ''), u.created_at, COALESCE(lrm.metadata, ''), lrm.cache_write_input_tokens,
+			            COALESCE(lb.pool_id, ''), COALESCE(lq.plan, ''), COALESCE(lb.reference_cost, 0),
+			            (lc.request_id IS NOT NULL), ` + db.adaptiveQuotaRateSQL() + `
 	           FROM (` + pageIDs + `) page
 	           JOIN usage_logs u ON u.id = page.id
 	           LEFT JOIN accounts a ON u.account_id = a.id
+               LEFT JOIN codex_local_request_metadata lrm ON lrm.usage_log_id=u.id
+               LEFT JOIN codex_local_event_bindings lb ON lb.usage_log_id=u.id
+               LEFT JOIN codex_local_weekly_quota lq ON lq.usage_log_id=u.id
+               LEFT JOIN request_conversations lc ON u.inbound_endpoint='codex-local' AND lc.request_id=u.request_id
 	           ORDER BY u.created_at DESC, u.id DESC`
 
 	rows, err := db.conn.QueryContext(ctx, query, args...)
@@ -6862,14 +6941,18 @@ func (db *DB) ListUsageLogsByTimeRangePaged(ctx context.Context, f UsageLogFilte
 		l := &UsageLog{}
 		var credentialRaw interface{}
 		var createdAtRaw interface{}
+		var localMetadata string
+		var localCacheWrite sql.NullInt64
+		var localQuota LocalQuotaReference
 		var nullUpstreamResponseModel sql.NullString
 		var nullUpstreamModelMismatch sql.NullBool
 		if err := rows.Scan(&l.ID, &l.AccountID, &l.ClientIP, &l.Endpoint, &l.Model, &l.EffectiveModel, &nullUpstreamResponseModel, &nullUpstreamModelMismatch, &l.PromptTokens, &l.CompletionTokens, &l.TotalTokens, &l.StatusCode, &l.DurationMs,
-			&l.InputTokens, &l.OutputTokens, &l.ReasoningTokens, &l.FirstTokenMs, &l.WsAcquireMs, &l.ReasoningEffort, &l.EffectiveReasoningEffort, &l.InboundEndpoint, &l.UpstreamEndpoint, &l.Stream, &l.Compact, &l.HasCompactionHistory, &l.Ultra, &l.ViaWebsocket, &l.CachedTokens, &l.ImageInputTokens, &l.ImageOutputTokens, &l.CachedImageInputTokens, &l.CacheWrite5mTokens, &l.CacheWrite1hTokens,
+			&l.InputTokens, &l.OutputTokens, &l.ReasoningTokens, &l.FirstTokenMs, &l.WsAcquireMs, &l.ReasoningEffort, &l.EffectiveReasoningEffort, &l.InboundEndpoint, &l.UpstreamEndpoint, &l.Stream, &l.Compact, &l.HasCompactionHistory, &l.ToolCall, &l.Ultra, &l.ViaWebsocket, &l.CachedTokens, &l.ImageInputTokens, &l.ImageOutputTokens, &l.CachedImageInputTokens, &l.CacheWrite5mTokens, &l.CacheWrite1hTokens,
 			&l.ServiceTier, &l.RequestedServiceTier, &l.ActualServiceTier, &l.BillingServiceTier, &l.APIKeyID, &l.APIKeyName, &l.APIKeyMasked, &l.ImageCount, &l.ImageWidth, &l.ImageHeight, &l.ImageBytes, &l.ImageFormat, &l.ImageSize,
 			&l.AccountBilled, &l.UserBilled, &l.UserBillingMode, &l.ImageUnitPrice, &l.BilledImageCount, &l.VideoSeconds, &l.IsRetryAttempt, &l.AttemptIndex, &l.UpstreamErrorKind, &l.ErrorMessage,
 			&l.ClientUserAgent, &l.UpstreamUserAgent, &l.UserAgentOverridden, &l.TurnStateOverridden, &l.TurnStateRewriteNote, &l.Channel, &l.QuotaPlan, &l.InternalReason, &l.ParentRequestID, &l.PromptPolicyIncidentID, &l.RequestID, &l.UpstreamRequestID, &l.UpstreamProxyID, &l.UpstreamProxyName, &l.InjectedTurnState, &l.UpstreamTurnState, &l.DaybreakProgram,
-			&credentialRaw, &l.AccountName, &createdAtRaw); err != nil {
+			&credentialRaw, &l.AccountName, &createdAtRaw, &localMetadata, &localCacheWrite,
+			&localQuota.PoolID, &localQuota.Plan, &localQuota.USD, &l.HasConversation, &l.QuotaUSDPerPercent); err != nil {
 			return nil, err
 		}
 		l.AccountEmail = accountEmailFromRawCredentials(credentialRaw)
@@ -6883,6 +6966,17 @@ func (db *DB) ListUsageLogsByTimeRangePaged(ctx context.Context, f UsageLogFilte
 			return nil, err
 		}
 		l.populateBillingBreakdown()
+		l.LocalRequestMetadata = parseLocalRequestMetadata(localMetadata)
+		if localCacheWrite.Valid {
+			l.CacheWriteInputTokens = &localCacheWrite.Int64
+		}
+		l.populateLocalAPIReference()
+		if l.InboundEndpoint == localusage.Endpoint && l.QuotaPlan == "" {
+			l.QuotaPlan = localUsageQuotaPlan()
+		}
+		if localQuota.PoolID != "" && localQuota.USD > 0 {
+			l.LocalQuotaReference = &localQuota
+		}
 		result.Logs = append(result.Logs, l)
 	}
 	return result, rows.Err()
@@ -6891,12 +6985,12 @@ func (db *DB) ListUsageLogsByTimeRangePaged(ctx context.Context, f UsageLogFilte
 // ListUsageLogsByFilter 按过滤条件查询请求日志，不分页，用于导出。
 func (db *DB) ListUsageLogsByFilter(ctx context.Context, f UsageLogFilter) ([]*UsageLog, error) {
 	where, args := db.buildUsageLogWhere(f)
-	where += ` ORDER BY u.created_at DESC`
+	where += ` ORDER BY u.created_at DESC, u.id DESC`
 
 	query := `SELECT u.id, u.account_id, COALESCE(u.client_ip, ''), u.endpoint, u.model, COALESCE(u.effective_model, ''), COALESCE(u.upstream_response_model, ''), u.upstream_model_mismatch, u.prompt_tokens, u.completion_tokens, u.total_tokens, u.status_code, u.duration_ms,
 			COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0), COALESCE(u.reasoning_tokens, 0),
 			COALESCE(u.first_token_ms, 0), COALESCE(u.ws_acquire_ms, 0), COALESCE(u.reasoning_effort, ''), COALESCE(u.effective_reasoning_effort, ''), COALESCE(u.inbound_endpoint, ''),
-			COALESCE(u.upstream_endpoint, ''), COALESCE(u.stream, false), COALESCE(u.compact, false), COALESCE(u.has_compaction_history, false), COALESCE(u.ultra, false), COALESCE(u.via_websocket, false), COALESCE(u.cached_tokens, 0), COALESCE(u.image_input_tokens, 0), COALESCE(u.image_output_tokens, 0), COALESCE(u.cached_image_input_tokens, 0), COALESCE(u.cache_write_5m_tokens, 0), COALESCE(u.cache_write_1h_tokens, 0), COALESCE(u.service_tier, ''),
+			COALESCE(u.upstream_endpoint, ''), COALESCE(u.stream, false), COALESCE(u.compact, false), COALESCE(u.has_compaction_history, false), u.tool_call, COALESCE(u.ultra, false), COALESCE(u.via_websocket, false), COALESCE(u.cached_tokens, 0), COALESCE(u.image_input_tokens, 0), COALESCE(u.image_output_tokens, 0), COALESCE(u.cached_image_input_tokens, 0), COALESCE(u.cache_write_5m_tokens, 0), COALESCE(u.cache_write_1h_tokens, 0), COALESCE(u.service_tier, ''),
 			COALESCE(u.requested_service_tier, ''), COALESCE(u.actual_service_tier, ''), COALESCE(u.billing_service_tier, ''),
 			COALESCE(u.api_key_id, 0), COALESCE(u.api_key_name, ''), COALESCE(u.api_key_masked, ''),
 			COALESCE(u.image_count, 0), COALESCE(u.image_width, 0), COALESCE(u.image_height, 0), COALESCE(u.image_bytes, 0),
@@ -6924,7 +7018,7 @@ func (db *DB) ListUsageLogsByFilter(ctx context.Context, f UsageLogFilter) ([]*U
 		var nullUpstreamResponseModel sql.NullString
 		var nullUpstreamModelMismatch sql.NullBool
 		if err := rows.Scan(&l.ID, &l.AccountID, &l.ClientIP, &l.Endpoint, &l.Model, &l.EffectiveModel, &nullUpstreamResponseModel, &nullUpstreamModelMismatch, &l.PromptTokens, &l.CompletionTokens, &l.TotalTokens, &l.StatusCode, &l.DurationMs,
-			&l.InputTokens, &l.OutputTokens, &l.ReasoningTokens, &l.FirstTokenMs, &l.WsAcquireMs, &l.ReasoningEffort, &l.EffectiveReasoningEffort, &l.InboundEndpoint, &l.UpstreamEndpoint, &l.Stream, &l.Compact, &l.HasCompactionHistory, &l.Ultra, &l.ViaWebsocket, &l.CachedTokens, &l.ImageInputTokens, &l.ImageOutputTokens, &l.CachedImageInputTokens, &l.CacheWrite5mTokens, &l.CacheWrite1hTokens,
+			&l.InputTokens, &l.OutputTokens, &l.ReasoningTokens, &l.FirstTokenMs, &l.WsAcquireMs, &l.ReasoningEffort, &l.EffectiveReasoningEffort, &l.InboundEndpoint, &l.UpstreamEndpoint, &l.Stream, &l.Compact, &l.HasCompactionHistory, &l.ToolCall, &l.Ultra, &l.ViaWebsocket, &l.CachedTokens, &l.ImageInputTokens, &l.ImageOutputTokens, &l.CachedImageInputTokens, &l.CacheWrite5mTokens, &l.CacheWrite1hTokens,
 			&l.ServiceTier, &l.RequestedServiceTier, &l.ActualServiceTier, &l.BillingServiceTier, &l.APIKeyID, &l.APIKeyName, &l.APIKeyMasked, &l.ImageCount, &l.ImageWidth, &l.ImageHeight, &l.ImageBytes, &l.ImageFormat, &l.ImageSize,
 			&l.AccountBilled, &l.UserBilled, &l.UserBillingMode, &l.ImageUnitPrice, &l.BilledImageCount, &l.VideoSeconds, &l.IsRetryAttempt, &l.AttemptIndex, &l.UpstreamErrorKind, &l.ErrorMessage,
 			&l.ClientUserAgent, &l.UpstreamUserAgent, &l.UserAgentOverridden, &l.TurnStateOverridden, &l.TurnStateRewriteNote, &l.Channel, &l.InternalReason, &l.ParentRequestID, &l.PromptPolicyIncidentID, &l.RequestID, &l.UpstreamRequestID, &l.UpstreamProxyID, &l.UpstreamProxyName, &l.InjectedTurnState, &l.UpstreamTurnState, &l.DaybreakProgram,

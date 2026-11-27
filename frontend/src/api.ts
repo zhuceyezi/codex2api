@@ -546,7 +546,7 @@ export type UsageLogQueryParams = {
   email?: string
   q?: string
   model?: string
-  endpoint?: string
+  endpoint?: string | readonly string[]
   apiKeyId?: string
   accountId?: string
   fast?: string
@@ -558,7 +558,10 @@ export type UsageLogQueryParams = {
   channel?: string
   status?: string
   errorOnly?: string
-  errorKind?: string
+  errorKind?: string | readonly string[]
+  types?: readonly string[]
+  includeToolCalls?: boolean
+  noMatches?: boolean
   retry?: string
   viaWebsocket?: string
   includeCanceled?: string
@@ -571,7 +574,9 @@ export function buildUsageLogSearchParams(params: UsageLogQueryParams) {
   if (params.email) search.set('email', params.email)
   if (params.q) search.set('q', params.q)
   if (params.model) search.set('model', params.model)
-  if (params.endpoint) search.set('endpoint', params.endpoint)
+  for (const endpoint of typeof params.endpoint === 'string' ? [params.endpoint] : params.endpoint ?? []) {
+    if (endpoint) search.append('endpoint', endpoint)
+  }
   if (params.apiKeyId) search.set('api_key_id', params.apiKeyId)
   if (params.accountId) search.set('account_id', params.accountId)
   if (params.fast) search.set('fast', params.fast)
@@ -583,7 +588,12 @@ export function buildUsageLogSearchParams(params: UsageLogQueryParams) {
   if (params.channel) search.set('channel', params.channel)
   if (params.status) search.set('status', params.status)
   if (params.errorOnly) search.set('error_only', params.errorOnly)
-  if (params.errorKind) search.set('error_kind', params.errorKind)
+  for (const kind of typeof params.errorKind === 'string' ? [params.errorKind] : params.errorKind ?? []) {
+    if (kind) search.append('error_kind', kind)
+  }
+  for (const type of params.types ?? []) search.append('type', type)
+  if (params.includeToolCalls) search.set('include_tool_calls', 'true')
+  if (params.noMatches) search.set('no_matches', 'true')
   if (params.retry) search.set('retry', params.retry)
   if (params.viaWebsocket) search.set('via_websocket', params.viaWebsocket)
   if (params.includeCanceled) search.set('include_canceled', params.includeCanceled)

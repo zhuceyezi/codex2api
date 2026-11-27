@@ -154,6 +154,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 			PRIMARY KEY(entity_id, job_kind)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_maintenance_jobs_due ON maintenance_jobs(job_kind, due_at, entity_id);`,
+		`CREATE TABLE IF NOT EXISTS local_usage_report_ids (id TEXT PRIMARY KEY);`,
 		`CREATE TABLE IF NOT EXISTS usage_logs (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			account_id INTEGER DEFAULT 0,
@@ -190,6 +191,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 				stream INTEGER DEFAULT 0,
 				compact INTEGER DEFAULT 0,
 				has_compaction_history INTEGER DEFAULT 0,
+				tool_call INTEGER NOT NULL DEFAULT 0,
 				ultra INTEGER DEFAULT 0,
 				via_websocket INTEGER DEFAULT 0,
 				cached_tokens INTEGER DEFAULT 0,
@@ -590,6 +592,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"usage_logs", "via_websocket", "INTEGER DEFAULT 0"},
 		{"usage_logs", "compact", "INTEGER DEFAULT 0"},
 		{"usage_logs", "has_compaction_history", "INTEGER DEFAULT 0"},
+		{"usage_logs", "tool_call", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_logs", "ultra", "INTEGER DEFAULT 0"},
 		{"usage_logs", "cached_tokens", "INTEGER DEFAULT 0"},
 		{"usage_logs", "image_input_tokens", "INTEGER DEFAULT 0"},

@@ -43,6 +43,7 @@ func (h *Handler) beginPendingUsage(c *gin.Context, body []byte, websocket bool)
 	stream := websocket || gjson.GetBytes(body, "stream").Bool()
 	input := &database.UsageLogInput{RequestID: requestID, Model: model, Stream: stream, ViaWebsocket: websocket, Endpoint: c.Request.URL.Path, InboundEndpoint: c.Request.URL.Path}
 	populateAPIKeyMetaFromContext(c, input)
+	h.db.SetDefaultStreamingAPIKey(c.Request.Context(), input)
 	populateClientIPFromRequest(c, input)
 	populateUserAgentMetaFromRequest(c, input)
 	populateCompactUsageMetaFromRequest(c, input)
@@ -76,6 +77,18 @@ func populatePendingFirstTokenFromRequest(c *gin.Context, input *database.UsageL
 		if progress.input.FirstTokenMs > 0 {
 			input.FirstTokenMs = progress.input.FirstTokenMs
 		}
+		progress.mu.Unlock()
+	}
+}
+
+// Capture tool calls for both completed and retried attempts.
+func populateToolCallFromProgress(c *gin.Context, input *database.UsageLogInput) {
+	if c == nil || c.Request == nil || input == nil {
+		return
+	}
+	if progress := progressFromContext(c.Request.Context()); progress != nil {
+		progress.mu.Lock()
+		input.ToolCall = input.ToolCall || progress.input.ToolCall
 		progress.mu.Unlock()
 	}
 }

@@ -115,7 +115,7 @@ export function TokensPerSecCell({ log }: { log: UsageMetricLog }) {
 }
 
 /** 首字 + 总耗时聚合列：横向双色胶囊，避免把整行撑高。 */
-export function TimingCell({ log }: { log: UsageMetricLog }) {
+export function TimingCell({ log, knownOnly = false }: { log: UsageMetricLog; knownOnly?: boolean }) {
   const { t } = useTranslation()
   const firstMs = log.first_token_ms || 0
   const durationMs = log.duration_ms || 0
@@ -134,18 +134,22 @@ export function TimingCell({ log }: { log: UsageMetricLog }) {
 
   return (
     <div className="inline-flex items-center gap-1" title={title || undefined}>
-      <UsageTimingBadge
-        kind="first"
-        label={t('usage.timingFirst')}
-        value={formatLatencyMs(firstMs)}
-        tone={firstTokenTone(firstMs)}
-      />
-      <UsageTimingBadge
-        kind="duration"
-        label={t('usage.timingDuration')}
-        value={formatLatencyMs(durationMs)}
-        tone={durationTone(durationMs)}
-      />
+      {(!knownOnly || firstMs > 0) && (
+        <UsageTimingBadge
+          kind="first"
+          label={t('usage.timingFirst')}
+          value={formatLatencyMs(firstMs)}
+          tone={firstTokenTone(firstMs)}
+        />
+      )}
+      {(!knownOnly || durationMs > 0) && (
+        <UsageTimingBadge
+          kind="duration"
+          label={t('usage.timingDuration')}
+          value={formatLatencyMs(durationMs)}
+          tone={durationTone(durationMs)}
+        />
+      )}
     </div>
   )
 }
