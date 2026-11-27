@@ -3210,7 +3210,7 @@ export default function Usage() {
                               </div>
                             </TableCell>,
                             model: <TableCell className="min-w-36">
-                              <div className="flex items-center gap-1.5 flex-wrap">
+                              <div className="flex flex-col items-start gap-1.5">
                                 {!isLocalCodexReport(log) && log.via_websocket && (
                                   <Badge
                                     variant="outline"
