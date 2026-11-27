@@ -173,6 +173,23 @@ func applyReasoningEffortModelToBody(rawBody []byte, entry ReasoningEffortModel)
 	return updatedBody, nil
 }
 
+func routeNoReasoningModel(body []byte, model string, supportedModels []string) ([]byte, string, bool) {
+	const luna = "gpt-6-luna"
+	if model == luna || !strings.EqualFold(strings.TrimSpace(extractReasoningEffort(body)), "none") ||
+		!isAllowedUpstreamCodexModel(model) || !modelIDInList(model, supportedModels) ||
+		gjson.GetBytes(body, "access_programs.cyber").Exists() {
+		return body, model, false
+	}
+	if _, program := auth.ParseDaybreakAlias(model); program != "" {
+		return body, model, false
+	}
+	updated, err := sjson.SetBytes(body, "model", luna)
+	if err != nil {
+		return body, model, false
+	}
+	return updated, luna, true
+}
+
 func (h *Handler) applyBaseModelMappingToBody(rawBody []byte, supportedModels []string) ([]byte, string, string, bool) {
 	originalModel := strings.TrimSpace(gjson.GetBytes(rawBody, "model").String())
 	effectiveModel := originalModel
@@ -204,7 +221,8 @@ func (h *Handler) applyBaseModelMappingToBody(rawBody []byte, supportedModels []
 		effectiveModel = mappedModel
 		mappingApplied = true
 	}
-	return updatedBody, originalModel, effectiveModel, mappingApplied
+	updatedBody, effectiveModel, routedToLuna := routeNoReasoningModel(updatedBody, effectiveModel, supportedModels)
+	return updatedBody, originalModel, effectiveModel, mappingApplied || routedToLuna
 }
 
 // accountModelMappingTargetModels returns the concrete upstream models that an
@@ -530,6 +548,7 @@ func (h *Handler) applyConfiguredCompactModelMappingToBody(rawBody []byte, suppo
 			if err != nil {
 				return rawBody, originalModel, originalModel, false
 			}
+			updatedBody, effectiveModel, _ = routeNoReasoningModel(updatedBody, effectiveModel, supportedModels)
 			return updatedBody, originalModel, effectiveModel, true
 		}
 	}
