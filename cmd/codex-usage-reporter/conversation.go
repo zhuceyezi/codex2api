@@ -72,7 +72,17 @@ type conversationRolloutRow struct {
 		ThreadID   string             `json:"thread_id"`
 		ResponseID string             `json:"response_id"`
 		Usage      *localusage.Tokens `json:"usage"`
-		Item       struct {
+		Content    []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Item struct {
+			Moderation struct {
+				Display struct {
+					Mode string `json:"mode"`
+				} `json:"display"`
+			} `json:"moderation"`
+			Text    string `json:"text"`
 			Type    string `json:"type"`
 			Content []struct {
 				Type string `json:"type"`
@@ -196,7 +206,14 @@ func (h modelHook) conversationFromCheckpoint(f *os.File, thread string, start, 
 			}
 		}
 	})
-	if usageCount != 1 || !matches || otherTurn {
+	if otherTurn {
+		return nil, false
+	}
+	if usageCount == 0 {
+		// Some Desktop builds persist token usage only after this hook returns.
+		return h.conversationBeforeUsage(f, start, after)
+	}
+	if usageCount != 1 || !matches {
 		return nil, false
 	}
 	request := h.conversationInput(f, start)
@@ -204,6 +221,76 @@ func (h modelHook) conversationFromCheckpoint(f *os.File, thread string, start, 
 		Request: request.json("input"), Response: response.json("output"),
 		Truncated: request.truncated || response.truncated,
 	}
+	if !body.Valid() {
+		return nil, toolCall
+	}
+	return body, toolCall
+}
+
+// A live, verified Pre checkpoint bounds this request. Before its usage is
+// persisted, accept only visible assistant messages independently confirmed
+// by matching same-turn AgentMessage events. Never include tool arguments.
+func (h modelHook) conversationBeforeUsage(f *os.File, start int64, data []byte) (*localusage.Conversation, bool) {
+	if !upstreamIdentifier.MatchString(h.ResponseID) {
+		return nil, false
+	}
+	var messages, confirmations, phases []string
+	var toolCall, invalid bool
+	walkRollout(data, func(row conversationRolloutRow, _ []byte) {
+		p := row.Payload
+		switch {
+		case p.TurnID != "" && p.TurnID != h.TurnID:
+			invalid = true
+		case row.Type == "event_msg" && (p.Type == "task_started" || p.Type == "task_complete" || p.Type == "turn_aborted"):
+			invalid = true
+		case row.Type == "event_msg" && p.Type == "item_completed" && p.Item.Type == "AgentMessage" && p.TurnID == h.TurnID:
+			if p.ThreadID != "" && h.ThreadID != "" && p.ThreadID != h.ThreadID {
+				invalid = true
+			}
+			if mode := p.Item.Moderation.Display.Mode; mode != "" && mode != "show" {
+				invalid = true
+			}
+			text := p.Item.Text
+			if text == "" {
+				for _, c := range p.Item.Content {
+					if c.Type == "Text" || c.Type == "text" {
+						text += c.Text
+					}
+				}
+			}
+			if text != "" {
+				confirmations = append(confirmations, text)
+			}
+		case row.Type == "response_item" && p.Type == "message" && p.Role == "assistant":
+			var text string
+			for _, c := range p.Content {
+				if c.Type == "output_text" {
+					text += c.Text
+				}
+			}
+			if text != "" {
+				messages = append(messages, text)
+				phases = append(phases, p.Phase)
+			}
+		case row.Type == "response_item" && toolcall.IsResponseItem(p.Type):
+			toolCall = true
+		}
+	})
+	if invalid || len(messages) != len(confirmations) {
+		return nil, false
+	}
+	var response conversationPart
+	for i, text := range messages {
+		if text != confirmations[i] {
+			return nil, false
+		}
+		msg, _ := json.Marshal(map[string]any{"type": "message", "role": "assistant", "phase": phases[i],
+			"content": []map[string]string{{"type": "output_text", "text": text}}})
+		response.append(msg)
+	}
+	request := h.conversationInputFiltered(f, start, false)
+	body := &localusage.Conversation{Request: request.json("input"), Response: response.json("output"),
+		Truncated: request.truncated || response.truncated}
 	if !body.Valid() {
 		return nil, toolCall
 	}
@@ -306,6 +393,10 @@ func (h modelHook) matchesUsage(row conversationRolloutRow, thread string) bool 
 }
 
 func (h modelHook) conversationInput(f *os.File, end int64) conversationPart {
+	return h.conversationInputFiltered(f, end, true)
+}
+
+func (h modelHook) conversationInputFiltered(f *os.File, end int64, allowTools bool) conversationPart {
 	var part conversationPart
 	start := max(0, end-maxRolloutSlice)
 	data, ok := rolloutSlice(f, start, end)
@@ -333,7 +424,7 @@ func (h modelHook) conversationInput(f *os.File, end int64) conversationPart {
 					knownBoundary = true
 				}
 			}
-		case afterModelRequest && row.Type == "response_item" && (p.Type == "function_call_output" || p.Type == "custom_tool_call_output"):
+		case allowTools && afterModelRequest && row.Type == "response_item" && (p.Type == "function_call_output" || p.Type == "custom_tool_call_output"):
 			part.append(rolloutPayload(line))
 		}
 	})

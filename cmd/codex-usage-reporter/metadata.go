@@ -12,8 +12,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/codex2api/internal/localusage"
+	"github.com/google/uuid"
 )
 
 const (
@@ -132,7 +134,7 @@ func (s rolloutHeader) client() string {
 		return "exec"
 	case "vscode":
 		switch s.Originator {
-		case "Codex Desktop":
+		case "Codex Desktop", "codex_work_desktop":
 			return "desktop"
 		case "codex_vscode", "codex-vscode":
 			return "ide"
@@ -143,6 +145,26 @@ func (s rolloutHeader) client() string {
 		}
 	}
 	return ""
+}
+
+func rolloutMatchesThread(name, thread string) bool {
+	const timestampLayout = "2006-01-02T15-04-05"
+	stem, hasPrefix := strings.CutPrefix(name, "rollout-")
+	stem, hasExtension := strings.CutSuffix(stem, ".jsonl")
+	if !hasPrefix || !hasExtension || len(stem) <= len(timestampLayout) || stem[len(timestampLayout)] != '-' {
+		return false
+	}
+	if _, err := time.Parse(timestampLayout, stem[:len(timestampLayout)]); err != nil {
+		return false
+	}
+	ids := stem[len(timestampLayout)+1:]
+	if ids == thread {
+		return true
+	}
+	// A revert keeps the thread ID and assigns its new file a distinct rollout ID.
+	rolloutID, sameThread := strings.CutPrefix(ids, thread+"_")
+	id, err := uuid.Parse(rolloutID)
+	return sameThread && err == nil && id.String() == rolloutID
 }
 
 func (h modelHook) openRollout(home string) (*os.File, rolloutHeader) {
@@ -161,7 +183,7 @@ func (h modelHook) openRollout(home string) (*os.File, rolloutHeader) {
 		return nil, empty
 	}
 	name := filepath.Base(rel)
-	if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, "-"+thread+".jsonl") {
+	if !rolloutMatchesThread(name, thread) {
 		return nil, empty
 	}
 	if dir, err := os.Lstat(base); err != nil || !dir.IsDir() {
