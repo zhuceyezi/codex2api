@@ -6858,7 +6858,7 @@
     "payloadRules": "请求体重写规则",
     "payloadRulesDesc": "按条件改写发往上游的请求体：追加/覆盖系统提示词 instructions、覆盖 service_tier、按条件映射思考强度等。",
     "payloadRulesWarning": "覆盖 instructions 会替换 Codex CLI 自带的官方系统提示词，可能影响其工具调用行为；改写 instructions 也会使上游 prompt cache 失效，请保持规则文本稳定。生图请求不受规则影响。",
-    "payloadRulesHint": "规则组：default（缺失才写入）/ override（无条件覆盖）/ append（字符串追加）/ filter（删除字段）及 *_raw 原始 JSON 变体；匹配门支持 models 通配、headers、match / not_match / exist / not_exist。仅设置 model 的覆盖规则在选号前生效。stream、input、store、prompt_cache_key 为受保护字段。",
+    "payloadRulesHint": "规则组：default（缺失才写入）/ override（无条件覆盖）/ append（字符串追加）/ filter（删除字段）及 *_raw 原始 JSON 变体；匹配门支持 models 通配、headers、match / not_match / exist / not_exist。覆盖规则设置 model 时可同时设置 reasoning.effort，两者在选号前生效。stream、input、store、prompt_cache_key 为受保护字段。",
     "payloadRulesJsonError": "JSON 格式错误",
     "payloadRulesObserved": "客户端透传的系统提示词样本",
     "payloadRulesObservedDesc": "网关本身没有默认系统提示词，instructions 由客户端透传；这里展示最近观测到的原文（规则改写前），方便照着写追加/覆盖规则。",
@@ -7353,7 +7353,7 @@
         "title": "受保护字段",
         "p1": "以下字段不允许被规则改写，以免破坏调度与协议：",
         "b1": "stream、input、store、prompt_cache_key。",
-        "b2": "单独用一条覆盖规则设置 model，可在选号前切换模型。匹配条件可用 reasoning.effort 等请求字段。",
+        "b2": "可在同一条覆盖规则里设置 model 和 reasoning.effort，两者在选号前生效。",
         "b3": "字段路径使用点号分层，例如 reasoning.effort。",
         "callout": "若规则未生效，先检查是否写了受保护字段、匹配门是否过严，以及是否已点击保存。"
       },

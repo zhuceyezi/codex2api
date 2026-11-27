@@ -67,7 +67,7 @@ import (
 
 // payloadProtectedRoots 是禁止改写的字段根：网关的调度、计费、会话隔离与
 // WS 帧协议依赖这些字段，规则应用又发生在选号之后，改写会造成状态错位。
-// 仅覆盖 model 的独立规则在调度前执行。
+// model 覆盖规则及其可选的 reasoning.effort 在调度前执行。
 var payloadProtectedRoots = map[string]struct{}{
 	"model":            {},
 	"stream":           {},
@@ -101,6 +101,7 @@ type PayloadRule struct {
 	Params json.RawMessage `json:"params"`
 
 	modelTarget string
+	modelEffort string
 }
 
 // PayloadRuleIdentity 承载请求的下游身份，供 api_key_* / group_* / account_* 匹配门
@@ -321,8 +322,17 @@ func validatePayloadRuleParams(rule *PayloadRule, kind string) error {
 		}
 		if value, ok := params["model"]; kind == "override" && ok {
 			target, _ := value.(string)
-			if len(params) != 1 || target == "" || security.ValidateModelName(target) != nil {
-				return fmt.Errorf("模型覆盖须单独设置 model，且值须为有效模型名")
+			maxParams := 1
+			if value, present := params["reasoning.effort"]; present {
+				effort, _ := value.(string)
+				rule.modelEffort = normalizeConfiguredReasoningEffort(effort, target)
+				if rule.modelEffort == "" {
+					return fmt.Errorf("模型覆盖需要有效的 reasoning.effort")
+				}
+				maxParams++
+			}
+			if len(params) > maxParams || target == "" || security.ValidateModelName(target) != nil {
+				return fmt.Errorf("模型覆盖仅支持有效的 model 和可选的 reasoning.effort")
 			}
 			if len(rule.AccountGroupIDs)+len(rule.AccountGroupNames)+len(rule.AccountPlans) != 0 {
 				return fmt.Errorf("模型覆盖在调度前执行，不能按已选账号匹配")
@@ -497,28 +507,34 @@ func payloadValueEquals(result gjson.Result, want any) bool {
 	return reflect.DeepEqual(result.Value(), want)
 }
 
-// applyPayloadModelOverride applies model-only overrides before validation and account selection.
+// applyPayloadModelOverride applies routing overrides before validation and account selection.
 func (h *Handler) applyPayloadModelOverride(c *gin.Context, body []byte, model string, mapped bool, supportedModels []string) ([]byte, string, bool) {
 	rules := CurrentPayloadRules()
 	if rules == nil || len(rules.modelOverrides) == 0 || !modelIDInList(model, supportedModels) ||
 		gjson.GetBytes(body, "model").Type != gjson.String || !gjson.ValidBytes(body) {
 		return body, model, mapped
 	}
-	original := model
 	identity := h.payloadRuleIdentity(c)
+	var matched *PayloadRule
 	for _, rule := range rules.modelOverrides {
-		if payloadRuleMatches(rule, body, original, c.Request.Header, identity) {
-			model = rule.modelTarget
+		if payloadRuleMatches(rule, body, model, c.Request.Header, identity) {
+			matched = rule
 		}
 	}
-	if model == original {
-		return body, original, mapped
+	if matched == nil {
+		return body, model, mapped
 	}
-	updated, err := sjson.SetBytes(body, "model", model)
+	var updated []byte
+	var err error
+	if matched.modelEffort != "" {
+		updated, err = applyReasoningEffortModelToBody(body, ReasoningEffortModel{Model: matched.modelTarget, Effort: matched.modelEffort})
+	} else {
+		updated, err = sjson.SetBytes(body, "model", matched.modelTarget)
+	}
 	if err != nil {
-		return body, original, mapped
+		return body, model, mapped
 	}
-	return updated, model, true
+	return updated, matched.modelTarget, mapped || model != matched.modelTarget
 }
 
 // ApplyPayloadRulesToBody 按当前规则集改写请求体。model 为映射后的生效模型，
