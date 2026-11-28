@@ -8,7 +8,7 @@ import (
 	"github.com/codex2api/internal/liveupdates"
 )
 
-const sharedQuotaFitVersion = 4
+const sharedQuotaFitVersion = 5
 const sharedQuotaJumpWindow = 10
 
 // Keep the first reading of each integer plateau. Its successor bounds one
@@ -59,13 +59,12 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 		if s.SharedFit != nil {
 			previouslyProcessed = s.Last.At
 		}
-		// Rebuild the jump window from this cycle, preserving previously recorded history.
-		end, reset := s.Last.At, s.Last.Reset
+		// Replay retained observations to reconstruct the same daily rates the live fit produces.
+		end := s.Last.At
 		if previouslyProcessed == 0 && len(readings) > 0 {
-			last := readings[len(readings)-1]
-			end, reset = last.at, last.reset
+			end = readings[len(readings)-1].at
 		}
-		start := reset - int64(adaptiveQuotaWeek/time.Second)
+		start := end - quotaCalibrationDays*24*60*60
 		var err error
 		readings, err = db.adaptiveQuotaReadings(ctx, start-1, end)
 		if err != nil || len(readings) == 0 {
@@ -73,6 +72,7 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 		}
 		s.SharedFit = &sharedQuotaFit{Version: sharedQuotaFitVersion}
 		s.Trial = nil
+		s.DailyRates = nil
 	}
 	if len(readings) == 0 {
 		return nil
@@ -128,6 +128,16 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 		if delta == 1 {
 			s.Confirmed = fit.JumpLoss.observe(s.Confirmed, cost)
 			s.Calibrated = true
+			day := end.In(quotaHistoryLocation).Format(time.DateOnly)
+			if len(s.DailyRates) == 0 || s.DailyRates[len(s.DailyRates)-1].Date != day {
+				s.DailyRates = append(s.DailyRates, UsageQuotaDailyRate{Date: day})
+				if len(s.DailyRates) > quotaCalibrationDays {
+					s.DailyRates = s.DailyRates[1:]
+				}
+			}
+			point := &s.DailyRates[len(s.DailyRates)-1]
+			point.USDPerPercent = s.Confirmed
+			point.Samples++
 			if next.At > previouslyProcessed {
 				rates = append(rates, sharedQuotaRate{generation: r.generation, from: next.At, rate: s.Confirmed})
 			}

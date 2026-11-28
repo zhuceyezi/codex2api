@@ -38,6 +38,7 @@ type adaptiveQuotaState struct {
 	Confirmed    float64
 	Calibrated   bool
 	CycleSeeded  bool
+	DailyRates   []UsageQuotaDailyRate `json:",omitempty"`
 	SharedFit    *sharedQuotaFit
 	Trial        *adaptiveQuotaEvidence
 }

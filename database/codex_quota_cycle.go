@@ -73,6 +73,15 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 	if err != nil {
 		return err
 	}
+	if db.adaptiveQuotaLocal {
+		firstDay := now.In(quotaHistoryLocation).AddDate(0, 0, 1-quotaCalibrationDays).Format(time.DateOnly)
+		group.DailyRates = nil
+		for _, point := range s.DailyRates {
+			if point.Date >= firstDay {
+				group.DailyRates = append(group.DailyRates, point)
+			}
+		}
+	}
 	start, end := s.currentCycle(now)
 	group.Models = []UsageModelStat{}
 	if start.IsZero() {
