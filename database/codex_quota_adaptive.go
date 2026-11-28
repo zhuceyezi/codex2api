@@ -38,6 +38,7 @@ type adaptiveQuotaState struct {
 	Confirmed    float64
 	Calibrated   bool
 	CycleSeeded  bool
+	SharedFit    *sharedQuotaFit
 	Trial        *adaptiveQuotaEvidence
 }
 
@@ -96,7 +97,7 @@ func (db *DB) loadAdaptiveQuota(ctx context.Context) (adaptiveQuotaState, string
 	return state, stored, err
 }
 
-func (db *DB) saveAdaptiveQuota(ctx context.Context, previous string, s adaptiveQuotaState, rateFrom, deleteAt, deleteGeneration int64) error {
+func (db *DB) saveAdaptiveQuota(ctx context.Context, previous string, s adaptiveQuotaState, rateFrom, deleteAt, deleteGeneration int64, fitted ...sharedQuotaRate) error {
 	encoded, err := json.Marshal(s)
 	if err != nil {
 		return err
@@ -148,6 +149,14 @@ func (db *DB) saveAdaptiveQuota(ctx context.Context, previous string, s adaptive
 				(account_id,generation,effective_at,usd_per_percent) VALUES($1,$2,$3,$4)
 				ON CONFLICT(account_id,generation,effective_at) DO NOTHING`,
 				db.adaptiveQuotaAccount, s.Last.Generation, db.timeArg(time.Unix(rateFrom, 0)), s.rate()); err != nil {
+				return err
+			}
+		}
+		for _, rate := range fitted {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO codex_adaptive_quota_rates
+				(account_id,generation,effective_at,usd_per_percent) VALUES($1,$2,$3,$4)
+				ON CONFLICT(account_id,generation,effective_at) DO UPDATE SET usd_per_percent=excluded.usd_per_percent`,
+				db.adaptiveQuotaAccount, rate.generation, db.timeArg(time.Unix(rate.from, 0)), rate.rate); err != nil {
 				return err
 			}
 		}
@@ -237,6 +246,9 @@ func (db *DB) advanceAdaptiveQuota(ctx context.Context, now time.Time) error {
 		liveupdates.Publish(liveupdates.Usage, 0)
 		liveupdates.PublishImmediate(liveupdates.Usage, 0)
 		return nil
+	}
+	if db.adaptiveQuotaLocal && db.GetUsageLogMode() == UsageLogModeFull {
+		return db.advanceSharedQuota(ctx, s, stored, readings)
 	}
 	if !s.CycleSeeded && !s.Calibrated && s.Trial == nil {
 		seeded, err := db.seedQuotaFromCycle(ctx, now, &s)
