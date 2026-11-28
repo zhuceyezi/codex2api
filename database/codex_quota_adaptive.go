@@ -427,7 +427,13 @@ func (db *DB) AdaptiveCodexQuotaProbeDue(ctx context.Context, now time.Time) (bo
 		return false, err
 	}
 	cost, err := db.adaptiveQuotaTailCost(ctx, s, time.Unix(s.Last.At, 0), now)
-	return err == nil && cost/s.rate() >= 4, err
+	threshold := 4.0
+	if db.adaptiveQuotaLocal {
+		// Sample active shared traffic before a whole point is spent so the
+		// last-old / first-new bracket is narrower than the regular poll.
+		threshold = 0.25
+	}
+	return err == nil && cost/s.rate() >= threshold, err
 }
 
 func (db *DB) adaptiveQuotaStatus(ctx context.Context, s adaptiveQuotaState, now time.Time) (*AdaptiveQuotaStatus, error) {
