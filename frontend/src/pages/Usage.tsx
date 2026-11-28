@@ -202,7 +202,8 @@ function getStatusBadgeClassName(statusCode: number): string {
 type UsagePresetRangeKey = 'today' | TimeRangeKey
 const USAGE_TIME_RANGE_OPTIONS: UsagePresetRangeKey[] = ['today', '1h', '6h', '24h', '7d', '30d']
 const TOOL_CALL_USAGE_TYPE = 'tool-call'
-const DEFAULT_USAGE_TYPES = ['stream', 'sync', 'local-report', 'compact', 'history', TOOL_CALL_USAGE_TYPE] as const
+const IMAGE_GENERATION_USAGE_TYPE = 'image-generation'
+const DEFAULT_USAGE_TYPES = ['stream', 'sync', 'local-report', 'compact', 'history', TOOL_CALL_USAGE_TYPE, IMAGE_GENERATION_USAGE_TYPE] as const
 const USAGE_ENDPOINTS = ['/v1/chat/completions', '/v1/responses', '/v1/images/generations', '/v1/images/edits', '/v1/messages', 'codex-local'] as const
 const USAGE_ERROR_KINDS = ['rate_limited_model', 'client', 'server', 'unauthorized', 'transport', 'usage_limit', 'payment_required', 'cyber_policy', 'upstream_error', 'upstream_timeout'] as const
 const USAGE_TRANSPORTS = ['http', 'ws'] as const
@@ -1743,7 +1744,8 @@ function UsageRequestTypeBadges({ log }: { log: UsageLog }) {
           <LocalCodexTypeBadges metadata={log.local_request_metadata} />
         </>
       ) : <StreamBadge stream={log.stream} />}
-      {log.tool_call && (
+      {log.generated_image && <Badge variant="outline" className={cn(usageRequestTypeBadgeClass, 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200')}><ImageIcon aria-hidden="true" className="size-3" />图像生成</Badge>}
+      {log.tool_call && !log.generated_image && (
         <Badge
           variant="outline"
           className={cn(usageRequestTypeBadgeClass, 'border-violet-300 bg-violet-50 text-violet-800 dark:border-violet-700 dark:bg-violet-950 dark:text-violet-200')}
@@ -2825,6 +2827,7 @@ export default function Usage() {
                       { label: t('usage.compactionTrigger'), value: 'compact' },
                       { label: t('usage.compactionHistory'), value: 'history' },
                       { label: t('usage.toolCall'), value: TOOL_CALL_USAGE_TYPE },
+                      { label: '图像生成', value: IMAGE_GENERATION_USAGE_TYPE },
                     ]}
                   />
                   <UsageFilterMultiSelect

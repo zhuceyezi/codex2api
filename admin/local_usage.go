@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"github.com/codex2api/database"
 	"io"
 	"log"
 	"net/http"
@@ -25,6 +27,30 @@ func (h *Handler) registerLocalUsage(r *gin.Engine) {
 		return
 	}
 	expected := sha256.Sum256([]byte("Bearer " + secret))
+	r.POST(localusage.Path+localusage.GeneratedImageSuffix, func(c *gin.Context) {
+		presented := sha256.Sum256([]byte(c.GetHeader("Authorization")))
+		if subtle.ConstantTimeCompare(presented[:], expected[:]) != 1 {
+			c.Status(http.StatusUnauthorized)
+			return
+		}
+		var a localusage.GeneratedImage
+		decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, localusage.MaxGeneratedImageBody))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&a) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF || !a.Valid() {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		err := h.db.StoreLocalGeneratedImage(c.Request.Context(), a)
+		if errors.Is(err, database.ErrGeneratedImagePending) {
+			c.Status(http.StatusConflict)
+			return
+		}
+		if err != nil {
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
+		c.Status(http.StatusNoContent)
+	})
 	r.POST(localusage.Path, func(c *gin.Context) {
 		presented := sha256.Sum256([]byte(c.GetHeader("Authorization")))
 		if subtle.ConstantTimeCompare(presented[:], expected[:]) != 1 {

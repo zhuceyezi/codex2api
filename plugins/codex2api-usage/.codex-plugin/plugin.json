@@ -1,6 +1,6 @@
 {
   "name": "codex2api-usage",
-  "version": "0.3.4",
+  "version": "0.3.6",
   "description": "Report local Codex usage and current request details to a codex2api instance.",
   "hooks": "./hooks/hooks.json",
   "interface": {

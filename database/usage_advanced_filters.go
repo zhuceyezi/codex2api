@@ -8,6 +8,7 @@ import (
 )
 
 const UsageTypeToolCall = "tool-call"
+const UsageTypeImageGeneration = "image-generation"
 
 func usageTypePredicate(kind string) string {
 	switch kind {
@@ -21,6 +22,8 @@ func usageTypePredicate(kind string) string {
 		return "COALESCE(u.compact, false)"
 	case "history":
 		return "COALESCE(u.has_compaction_history, false)"
+	case UsageTypeImageGeneration:
+		return generatedImageExists
 	case UsageTypeToolCall:
 		return "u.tool_call"
 	default:
@@ -67,6 +70,10 @@ func (f UsageLogFilter) matchesUsageTypes(row UsageLog) bool {
 			}
 		case "history":
 			if row.HasCompactionHistory {
+				return true
+			}
+		case UsageTypeImageGeneration:
+			if row.GeneratedImage {
 				return true
 			}
 		case UsageTypeToolCall:

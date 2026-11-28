@@ -174,11 +174,11 @@ func (h modelHook) openRollout(home string) (*os.File, rolloutHeader) {
 		thread = h.SessionID
 	}
 	if home == "" || !upstreamIdentifier.MatchString(h.SessionID) ||
-		!upstreamIdentifier.MatchString(thread) || !filepath.IsAbs(h.TranscriptPath) {
+		!upstreamIdentifier.MatchString(thread) || !filepath.IsAbs(normalizeRolloutPath(h.TranscriptPath)) {
 		return nil, empty
 	}
 	base := filepath.Join(home, "sessions")
-	rel, err := filepath.Rel(base, h.TranscriptPath)
+	rel, err := filepath.Rel(normalizeRolloutPath(base), normalizeRolloutPath(h.TranscriptPath))
 	if err != nil || !filepath.IsLocal(rel) {
 		return nil, empty
 	}

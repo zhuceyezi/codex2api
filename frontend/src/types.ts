@@ -3785,6 +3785,7 @@ export interface UsageLog {
   upstream_endpoint: string
   stream: boolean
   tool_call?: boolean
+  generated_image?: boolean
   compact: boolean
   has_compaction_history: boolean
   ultra?: boolean

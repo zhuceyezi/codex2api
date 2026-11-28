@@ -4383,6 +4383,7 @@ func (db *DB) RebindAccountProxyURLs(ctx context.Context, oldURL, newURL string)
 // UsageLog 请求日志行
 type UsageLog struct {
 	QuotaUSDPerPercent    float64                     `json:"quota_usd_per_percent,omitempty"`
+	GeneratedImage        bool                        `json:"generated_image,omitempty"`
 	HasConversation       bool                        `json:"has_conversation,omitempty"`
 	LocalAPIReference     *LocalAPIReference          `json:"local_api_reference,omitempty"`
 	LocalQuotaReference   *LocalQuotaReference        `json:"local_quota_reference,omitempty"`
@@ -6921,7 +6922,7 @@ func (db *DB) ListUsageLogsByTimeRangePaged(ctx context.Context, f UsageLogFilte
 			            COALESCE(u.internal_reason, ''), COALESCE(u.parent_request_id, ''), COALESCE(u.prompt_policy_incident_id, ''), COALESCE(u.request_id, ''), COALESCE(u.upstream_request_id, ''), COALESCE(u.upstream_proxy_id, 0), COALESCE(u.upstream_proxy_name, ''), COALESCE(u.injected_turn_state, ''), COALESCE(u.upstream_turn_state, ''), COALESCE(u.daybreak_program, ''),
 			            COALESCE(CAST(a.credentials AS TEXT), '{}'), COALESCE(a.name, ''), u.created_at, COALESCE(lrm.metadata, ''), lrm.cache_write_input_tokens,
 			            COALESCE(lb.pool_id, ''), COALESCE(lq.plan, ''), COALESCE(lb.reference_cost, 0),
-			            (lc.request_id IS NOT NULL), ` + db.adaptiveQuotaRateSQL() + `
+			            (lc.request_id IS NOT NULL OR ` + generatedImageExists + `), ` + generatedImageExists + `, ` + db.adaptiveQuotaRateSQL() + `
 	           FROM (` + pageIDs + `) page
 	           JOIN usage_logs u ON u.id = page.id
 	           LEFT JOIN accounts a ON u.account_id = a.id
@@ -6952,7 +6953,7 @@ func (db *DB) ListUsageLogsByTimeRangePaged(ctx context.Context, f UsageLogFilte
 			&l.AccountBilled, &l.UserBilled, &l.UserBillingMode, &l.ImageUnitPrice, &l.BilledImageCount, &l.VideoSeconds, &l.IsRetryAttempt, &l.AttemptIndex, &l.UpstreamErrorKind, &l.ErrorMessage,
 			&l.ClientUserAgent, &l.UpstreamUserAgent, &l.UserAgentOverridden, &l.TurnStateOverridden, &l.TurnStateRewriteNote, &l.Channel, &l.QuotaPlan, &l.InternalReason, &l.ParentRequestID, &l.PromptPolicyIncidentID, &l.RequestID, &l.UpstreamRequestID, &l.UpstreamProxyID, &l.UpstreamProxyName, &l.InjectedTurnState, &l.UpstreamTurnState, &l.DaybreakProgram,
 			&credentialRaw, &l.AccountName, &createdAtRaw, &localMetadata, &localCacheWrite,
-			&localQuota.PoolID, &localQuota.Plan, &localQuota.USD, &l.HasConversation, &l.QuotaUSDPerPercent); err != nil {
+			&localQuota.PoolID, &localQuota.Plan, &localQuota.USD, &l.HasConversation, &l.GeneratedImage, &l.QuotaUSDPerPercent); err != nil {
 			return nil, err
 		}
 		l.AccountEmail = accountEmailFromRawCredentials(credentialRaw)

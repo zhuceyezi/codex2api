@@ -20,6 +20,13 @@
             "command": "/bin/sh \"$PLUGIN_ROOT/hooks/run.sh\" record",
             "commandWindows": "$arch = if ($env:PROCESSOR_ARCHITECTURE -eq \"ARM64\") { \"arm64\" } else { \"amd64\" }; & (Join-Path $env:PLUGIN_ROOT \"bin/reporter-windows-$arch.exe\") record; exit $LASTEXITCODE",
             "timeout": 3
+          },
+          {
+            "type": "command",
+            "command": "/bin/sh \"$PLUGIN_ROOT/hooks/run.sh\" images",
+            "commandWindows": "$arch = if ($env:PROCESSOR_ARCHITECTURE -eq \"ARM64\") { \"arm64\" } else { \"amd64\" }; & (Join-Path $env:PLUGIN_ROOT \"bin/reporter-windows-$arch.exe\") images; exit $LASTEXITCODE",
+            "timeout": 3,
+            "async": true
           }
         ]
       }
@@ -45,6 +52,19 @@
             "command": "/bin/sh \"$PLUGIN_ROOT/hooks/run.sh\" flush",
             "commandWindows": "$arch = if ($env:PROCESSOR_ARCHITECTURE -eq \"ARM64\") { \"arm64\" } else { \"amd64\" }; & (Join-Path $env:PLUGIN_ROOT \"bin/reporter-windows-$arch.exe\") flush; exit $LASTEXITCODE",
             "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh \"$PLUGIN_ROOT/hooks/run.sh\" images",
+            "commandWindows": "$arch = if ($env:PROCESSOR_ARCHITECTURE -eq \"ARM64\") { \"arm64\" } else { \"amd64\" }; & (Join-Path $env:PLUGIN_ROOT \"bin/reporter-windows-$arch.exe\") images; exit $LASTEXITCODE",
+            "timeout": 3,
+            "async": true
           }
         ]
       }

@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { MessageSquareText, Settings2 } from 'lucide-react'
 
-type Conversation = { request_id: string; endpoint: string; request_body: string; response_body: string; content_type: string; truncated: boolean; created_at: number }
+type Conversation = { generated_images?: string[]; request_id: string; endpoint: string; request_body: string; response_body: string; content_type: string; truncated: boolean; created_at: number }
 type ObjectValue = Record<string, unknown>
 function parse(text: string): unknown { try { return JSON.parse(text) } catch { return text } }
 function object(value: unknown): ObjectValue | undefined { return value && typeof value === 'object' && !Array.isArray(value) ? value as ObjectValue : undefined }
@@ -93,6 +93,12 @@ export function ConversationDetails({ logId }: { logId: number }) {
         {data.truncated && <p role="status" className="rounded-lg border p-3 text-sm">内容超过单侧 8 MiB 的留存上限，显示的是已保存部分。</p>}
         <PayloadSection title="输入 / Prompt" value={raw ? pretty(parse(data.request_body)) : requestText(data.request_body)} />
         <PayloadSection title="回答" value={raw ? data.response_body : responseText(data.response_body)} />
+        {!!data.generated_images?.length && <section className="space-y-2">
+          <h3 className="font-semibold">生成的图片</h3>
+          {data.generated_images.map((base64, index) =>
+            <img key={index} src={'data:image/png;base64,' + base64} alt={'生成的图片 ' + (index + 1)}
+              className="max-h-[60vh] w-auto max-w-full rounded-lg border object-contain" />)}
+        </section>}
       </>}
     </Modal>
   </>

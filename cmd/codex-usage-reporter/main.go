@@ -23,10 +23,11 @@ import (
 const configName = "codex2api-usage.json"
 
 type settings struct {
-	Endpoint       string `json:"endpoint"`
-	Token          string `json:"token"`
-	QuotaPoolID    string `json:"quota_pool_id,omitempty"`
-	QuotaCodexPath string `json:"quota_codex_path,omitempty"`
+	GeneratedImagesSince time.Time `json:"generated_images_since,omitempty"`
+	Endpoint             string    `json:"endpoint"`
+	Token                string    `json:"token"`
+	QuotaPoolID          string    `json:"quota_pool_id,omitempty"`
+	QuotaCodexPath       string    `json:"quota_codex_path,omitempty"`
 }
 
 func main() {
@@ -37,8 +38,8 @@ func main() {
 }
 
 func run(args []string, input io.Reader) error {
-	if len(args) != 1 || (args[0] != "start" && args[0] != "record" && args[0] != "flush" && args[0] != "sample") {
-		return errors.New("expected start, record, flush, or sample")
+	if len(args) != 1 || (args[0] != "start" && args[0] != "record" && args[0] != "flush" && args[0] != "sample" && args[0] != "images") {
+		return errors.New("expected start, record, flush, sample, or images")
 	}
 	if os.Getenv("CODEX_SKIP_USAGE_REPORT") == "1" {
 		return nil
@@ -60,7 +61,9 @@ func run(args []string, input io.Reader) error {
 	queue := filepath.Join(data, "pending")
 	switch args[0] {
 	case "flush":
-		return flush(queue, cfg, "")
+		err := flush(queue, cfg, "")
+		flushGeneratedImage(data, cfg)
+		return err
 	case "sample":
 		return sampleQuota(queue, cfg)
 	}
@@ -71,6 +74,13 @@ func run(args []string, input io.Reader) error {
 	}
 	home, _ := codexHome()
 	checkpoint := payload.checkpointFile(data, cfg.Token)
+	if args[0] == "images" {
+		if payload.Event == "Stop" || payload.Event == "PostModelRequest" {
+			payload.queueGeneratedImages(home, data, cfg)
+			flushGeneratedImage(data, cfg)
+		}
+		return nil
+	}
 	if args[0] == "start" {
 		if payload.Event == "PreModelRequest" {
 			payload.markConversationStart(home, checkpoint)
@@ -87,6 +97,11 @@ func run(args []string, input io.Reader) error {
 	}
 	now := time.Now().UTC()
 	event := localusage.Event{ID: hex.EncodeToString(id[:]), CreatedAt: now, Model: payload.Model, Tokens: *payload.Usage}
+	if !cfg.GeneratedImagesSince.IsZero() && !now.Before(cfg.GeneratedImagesSince) && (payload.SamplingKind == "" || payload.SamplingKind == "sampling") {
+		if id := generatedImageEventID(cfg.Token, payload.SessionID, payload.TurnID, payload.ResponseID); id != "" {
+			event.ID = id
+		}
+	}
 	if !event.Valid(now) {
 		return nil
 	}

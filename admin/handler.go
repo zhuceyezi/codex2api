@@ -8620,7 +8620,7 @@ func (h *Handler) GetUsageLogsErrorSummary(c *gin.Context) {
 	if !ok {
 		return
 	}
-	filter.ExcludeToolCalls = c.Query("include_tool_calls") != "true" && !slices.Contains(filter.Types, database.UsageTypeToolCall)
+	filter.ExcludeToolCalls = c.Query("include_tool_calls") != "true" && !slices.Contains(filter.Types, database.UsageTypeToolCall) && !slices.Contains(filter.Types, database.UsageTypeImageGeneration)
 	result, err := h.db.GetUsageErrorSummary(ctx, filter)
 	if err != nil {
 		writeInternalError(c, err)
@@ -8652,7 +8652,7 @@ func (h *Handler) GetUsageLogs(c *gin.Context) {
 				return
 			}
 
-			filter.ExcludeToolCalls = c.Query("include_tool_calls") != "true" && !slices.Contains(filter.Types, database.UsageTypeToolCall)
+			filter.ExcludeToolCalls = c.Query("include_tool_calls") != "true" && !slices.Contains(filter.Types, database.UsageTypeToolCall) && !slices.Contains(filter.Types, database.UsageTypeImageGeneration)
 			pending := h.db.PendingUsageLogs(filter)
 			result, err := h.db.ListUsageLogsByTimeRangePaged(ctx, filter)
 			if err != nil {
