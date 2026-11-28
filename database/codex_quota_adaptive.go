@@ -237,11 +237,15 @@ func (db *DB) advanceAdaptiveQuota(ctx context.Context, now time.Time) error {
 		if len(readings) == 0 {
 			return nil
 		}
+		r := readings[len(readings)-1]
 		plans, err := db.codexQuotaCalibrations(ctx, now)
 		if err != nil {
 			return err
 		}
-		r := readings[len(readings)-1]
+		if db.adaptiveQuotaLocal && db.GetUsageLogMode() == UsageLogModeFull && r.plan == adaptiveQuotaPlan {
+			s.Confirmed = plans[adaptiveQuotaPlan].USDPerPercent
+			return db.advanceSharedQuota(ctx, s, stored, readings)
+		}
 		if r.plan != adaptiveQuotaPlan || plans[adaptiveQuotaPlan].USDPerPercent <= 0 {
 			return nil
 		}
