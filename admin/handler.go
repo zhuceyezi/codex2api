@@ -75,6 +75,7 @@ type Handler struct {
 	promptTraceExporter    *promptTraceExporter
 
 	codexUsageRefreshRunning atomic.Bool
+	quotaRequests            chan struct{}
 
 	// executeClaudeUsageProbe is injectable for tests; production uses the
 	// provider-native Anthropic Messages request directly.

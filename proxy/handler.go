@@ -58,6 +58,8 @@ func upstreamErrorConsoleBody(body []byte) string {
 
 // Handler API 路由处理器
 type Handler struct {
+	OnModelRequest func()
+
 	conversations   *ConversationRecorder
 	store           *auth.Store
 	configKeys      map[string]bool // 配置文件中的静态 key

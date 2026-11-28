@@ -62,6 +62,9 @@ func (h *Handler) registerLocalUsage(r *gin.Engine) {
 			return
 		}
 		batch.QuotaSamples = validSamples
+		if len(batch.Events) > 0 {
+			h.NotifyQuotaRequest()
+		}
 		if err := h.db.RecordLocalUsageBatchFromIP(c.Request.Context(), batch, c.ClientIP()); err != nil {
 			log.Printf("写入本地 Codex 用量失败: %v", err)
 			c.Status(http.StatusServiceUnavailable)

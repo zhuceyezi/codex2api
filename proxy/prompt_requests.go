@@ -16,6 +16,9 @@ const promptRequestAction = "prompt_request_action"
 
 // RecordModelRequest captures the admitted payload and downstream reply on authenticated routes.
 func (h *Handler) RecordModelRequest(c *gin.Context) {
+	if h.OnModelRequest != nil {
+		h.OnModelRequest()
+	}
 	if !h.promptRequestRecordingEnabled() {
 		c.Next()
 		return
