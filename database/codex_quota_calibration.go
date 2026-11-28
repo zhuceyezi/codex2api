@@ -24,6 +24,7 @@ const (
 var quotaHistoryLocation = time.FixedZone("UTC+8", 8*60*60)
 
 type AdaptiveQuotaStatus struct {
+	RateEditable    bool `json:"rate_editable,omitempty"`
 	projectionAt    time.Time
 	Phase           string    `json:"phase"`
 	USDPerPercent   float64   `json:"usd_per_percent"`

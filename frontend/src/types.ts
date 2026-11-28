@@ -3543,6 +3543,7 @@ export interface UsageQuotaPlan {
   cycle_start?: ISODateString
   cycle_end?: ISODateString
   adaptive?: {
+    rate_editable?: boolean
     phase: 'baseline' | 'cycle' | 'provisional' | 'confirmed'
     usd_per_percent: number
     observed_percent: number

@@ -726,7 +726,8 @@ function QuotaRateTrendPanel({ plans }: { plans: UsageQuotaPlan[] }) {
   )
 }
 
-function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
+function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers, onRateSaved }: {
+  onRateSaved: () => Promise<unknown>
   quotaPlans?: UsageQuotaPlan[]
   stats: UsageModelStat[]
   showFullUsageNumbers: boolean
@@ -734,6 +735,9 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
   const { t, i18n } = useTranslation()
   const [selectedMetric, setSelectedMetric] = useState<ModelShareMetric | null>(null)
   const [selectedPlan, setSelectedPlan] = useState('')
+  const [rateDraft, setRateDraft] = useState<string | null>(null)
+  const [savingRate, setSavingRate] = useState(false)
+  const { showToast } = useToast()
   const rankingRef = useRef<HTMLDivElement>(null)
   const plan = quotaPlans.find((item) => quotaPlanKey(item) === selectedPlan) ?? quotaPlans[0]
   const cycleStart = plan?.cycle_start
@@ -808,6 +812,10 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
           ) : <strong>{quotaPlanLabel(t, plan)}</strong>}
           {adaptive ? (
             <>
+              {adaptive.rate_editable && <Button variant="outline" size="sm" aria-expanded={rateDraft !== null}
+                onClick={() => setRateDraft(rateDraft === null ? String(Number(adaptive.usd_per_percent.toFixed(4))) : null)}>
+                {t('usage.editQuotaRate')}
+              </Button>}
               <span>{t('usage.modelQuotaAdaptiveRate', { amount: formatCostCardValue(adaptive.usd_per_percent) })}</span>
               <span title={t('usage.modelQuotaObservedResetsAt', { time: formatBeijingTime(adaptive.resets_at) })}>
                 {t('usage.modelQuotaAdaptiveObserved', {
@@ -838,6 +846,30 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers }: {
             </>
           )}
         </div>
+      )}
+      {isQuota && adaptive?.rate_editable && rateDraft !== null && (
+        <form className="mb-4 flex flex-wrap items-end gap-2" onSubmit={async (event) => {
+          event.preventDefault()
+          const rate = Number(rateDraft)
+          if (savingRate || !Number.isFinite(rate) || rate <= 0) return
+          setSavingRate(true)
+          try {
+            await api.setQuotaRate(rate)
+            setRateDraft(null)
+            showToast(t('usage.quotaRateSaved'), 'success')
+            await onRateSaved()
+          } catch (error) {
+            showToast(error instanceof Error ? error.message : t('common.error'), 'error')
+          } finally {
+            setSavingRate(false)
+          }
+        }}>
+          <label className="grid gap-1 text-xs">{t('usage.quotaSeedLabel')}
+            <Input className="w-36" type="number" min="0" step="any" required value={rateDraft}
+              onChange={(event) => setRateDraft(event.target.value)} />
+          </label>
+          <Button type="submit" disabled={savingRate || !(Number(rateDraft) > 0)}>{t('common.save')}</Button>
+        </form>
       )}
       {items.length === 0 ? (
         <EmptyPanel accent="blue" icon={<BarChart3 />}
@@ -2514,7 +2546,7 @@ export default function Usage() {
         {showAnalysis && (
           <section className="usage-insights" aria-label={t('usage.usageAnalysis')}>
             {gatewayQuotaPlans.length > 0 && <QuotaRateTrendPanel plans={gatewayQuotaPlans} />}
-            <ModelStatsPanel stats={currentModelOverview?.model_stats ?? []} quotaPlans={currentModelOverview?.quota_plans} showFullUsageNumbers={showFullUsageNumbers} />
+            <ModelStatsPanel onRateSaved={refreshModelOverview} stats={currentModelOverview?.model_stats ?? []} quotaPlans={currentModelOverview?.quota_plans} showFullUsageNumbers={showFullUsageNumbers} />
             <FeatureStatsPanel stats={featureStats} totalRequests={rangeRequests} showFullUsageNumbers={showFullUsageNumbers} />
             <EndpointStatsPanel stats={endpointStats} totalRequests={rangeRequests} showFullUsageNumbers={showFullUsageNumbers} />
             <APIKeyStatsPanel stats={apiKeyStats} totalRequests={rangeRequests} showFullUsageNumbers={showFullUsageNumbers} />

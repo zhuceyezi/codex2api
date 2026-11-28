@@ -2,6 +2,8 @@ package admin
 
 import (
 	"context"
+	"github.com/gin-gonic/gin"
+	"net/http"
 	"time"
 )
 
@@ -52,4 +54,19 @@ func runQuotaProbes(ctx context.Context, requests <-chan struct{}, minInterval, 
 		timer.Reset(idleInterval)
 		probe()
 	}
+}
+
+func (h *Handler) SetQuotaRate(c *gin.Context) {
+	var input struct {
+		Rate float64 `json:"usd_per_percent" binding:"required,gt=0"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil {
+		writeError(c, http.StatusBadRequest, "请输入大于零的美元金额")
+		return
+	}
+	if err := h.db.SetSharedQuotaRate(c.Request.Context(), input.Rate); err != nil {
+		writeError(c, http.StatusConflict, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"usd_per_percent": input.Rate})
 }

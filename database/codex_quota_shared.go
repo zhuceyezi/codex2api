@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -30,6 +31,8 @@ type sharedQuotaRate struct {
 // For a one-point jump with spend c and points per dollar k, loss is
 // (c*k - 1)^2. Its weighted least-squares minimizer is sum(c)/sum(c*c).
 type sharedQuotaJumpLoss struct {
+	Seed        float64 `json:",omitempty"`
+	SeedAt      int64   `json:",omitempty"`
 	RecentCosts []float64
 }
 
@@ -45,11 +48,51 @@ func (loss *sharedQuotaJumpLoss) observe(rate, cost float64) float64 {
 	// Rebuild from the small window so an expired jump has zero influence.
 	const decay = 0.75
 	var sum, squared float64
+	for i := len(loss.RecentCosts); i < sharedQuotaJumpWindow; i++ {
+		sum = decay*sum + loss.Seed
+		squared = decay*squared + loss.Seed*loss.Seed
+	}
 	for _, c := range loss.RecentCosts {
 		sum = decay*sum + c
 		squared = decay*squared + c*c
 	}
 	return squared / sum
+}
+
+var errQuotaStateChanged = errors.New("quota state changed concurrently")
+
+func (db *DB) SetSharedQuotaRate(ctx context.Context, rate float64) error {
+	if !db.adaptiveQuotaLocal || rate <= 0 || math.IsNaN(rate) || math.IsInf(rate*rate*sharedQuotaJumpWindow, 0) {
+		return errors.New("invalid shared quota rate")
+	}
+	for {
+		s, previous, err := db.loadAdaptiveQuota(ctx)
+		if err != nil {
+			return err
+		}
+		if s.SharedFit == nil {
+			return errors.New("shared quota readings unavailable")
+		}
+		now := time.Now()
+		s.Confirmed, s.Trial = rate, nil
+		fit := s.SharedFit
+		fit.From, fit.Cost, fit.Points, fit.Increases = now.Unix(), 0, 0, 0
+		fit.JumpLoss = sharedQuotaJumpLoss{Seed: rate, SeedAt: now.Unix()}
+		day := now.In(quotaHistoryLocation).Format(time.DateOnly)
+		if len(s.DailyRates) == 0 || s.DailyRates[len(s.DailyRates)-1].Date != day {
+			s.DailyRates = append(s.DailyRates, UsageQuotaDailyRate{Date: day})
+		}
+		s.DailyRates[len(s.DailyRates)-1].USDPerPercent = rate
+		err = db.saveAdaptiveQuota(ctx, previous, s, -1, 0, 0, sharedQuotaRate{generation: s.Last.Generation, from: now.Unix(), rate: rate})
+		if errors.Is(err, errQuotaStateChanged) {
+			continue
+		}
+		if err == nil {
+			liveupdates.Publish(liveupdates.Usage, 0)
+			liveupdates.PublishImmediate(liveupdates.Usage, 0)
+		}
+		return err
+	}
 }
 
 func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stored string, readings []quotaObservation) error {
@@ -99,6 +142,10 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 			continue
 		}
 
+		if fit.Plateau.At < fit.JumpLoss.SeedAt {
+			fit.Plateau, fit.From = next, next.At
+			continue
+		}
 		// A jump across a long observation gap or with no nearby recorded
 		// traffic may include usage outside this ledger. Leave it unassigned.
 		if r.at-last.At > int64(quotaMaxSampleSpan/time.Second) {

@@ -116,8 +116,11 @@ func (db *DB) saveAdaptiveQuota(ctx context.Context, previous string, s adaptive
 			return err
 		}
 		n, err := result.RowsAffected()
-		if err != nil || n == 0 {
+		if err != nil {
 			return err
+		}
+		if n == 0 {
+			return errQuotaStateChanged
 		}
 		if deleteAt > 0 {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM codex_adaptive_quota_rates
@@ -430,8 +433,8 @@ func (db *DB) adaptiveQuotaStatus(ctx context.Context, s adaptiveQuotaState, now
 	}
 	observedAt := time.Unix(s.Last.At, 0).UTC()
 	status := &AdaptiveQuotaStatus{
-		projectionAt: observedAt,
-		Phase:        "baseline", USDPerPercent: s.rate(), ObservedPercent: s.Last.Used,
+		projectionAt: observedAt, RateEditable: db.adaptiveQuotaLocal && s.SharedFit != nil,
+		Phase: "baseline", USDPerPercent: s.rate(), ObservedPercent: s.Last.Used,
 		ObservedAt: observedAt, ResetsAt: time.Unix(s.Last.Reset, 0).UTC(),
 	}
 	if s.Trial != nil {

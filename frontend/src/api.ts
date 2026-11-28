@@ -1312,6 +1312,9 @@ export const api = {
   },
   // 区间统计卡片可携带与 /usage/logs 同一套维度筛选(账号/密钥/模型/端点/搜索等),
   // 后端会忽略状态类参数;累计字段始终全局。
+  setQuotaRate: (rate: number) => request<{ usd_per_percent: number }>('/usage/quota-rate', {
+    method: 'PUT', body: JSON.stringify({ usd_per_percent: rate }),
+  }),
   getUsageStats: (params: Partial<Omit<UsageLogQueryParams, 'start' | 'end'>> & {
     start?: string
     end?: string
