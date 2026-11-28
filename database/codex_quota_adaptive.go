@@ -153,6 +153,13 @@ func (db *DB) saveAdaptiveQuota(ctx context.Context, previous string, s adaptive
 			}
 		}
 		for _, rate := range fitted {
+			if rate.until > rate.from {
+				if _, err := tx.ExecContext(ctx, `UPDATE codex_adaptive_quota_rates SET usd_per_percent=$1
+					WHERE account_id=$2 AND generation=$3 AND effective_at>$4 AND effective_at<$5`,
+					rate.rate, db.adaptiveQuotaAccount, rate.generation, db.timeArg(time.Unix(rate.from, 0)), db.timeArg(time.Unix(rate.until, 0))); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO codex_adaptive_quota_rates
 				(account_id,generation,effective_at,usd_per_percent) VALUES($1,$2,$3,$4)
 				ON CONFLICT(account_id,generation,effective_at) DO UPDATE SET usd_per_percent=excluded.usd_per_percent`,
