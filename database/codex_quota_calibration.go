@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/codex2api/internal/liveupdates"
 )
 
 const (
@@ -161,7 +163,7 @@ func (db *DB) startCodexQuotaRecorder() {
 // Keep one unchanged reading a minute as well as every percentage change.
 func (db *DB) recordCodexWeeklyQuota(ctx context.Context, item quotaObservation) error {
 	return db.withSQLiteWriteLock(ctx, func() error {
-		_, err := db.conn.ExecContext(ctx, `
+		result, err := db.conn.ExecContext(ctx, `
 			INSERT INTO codex_weekly_quota_observations (account_id, generation, observed_at, reset_at, plan, used_percent)
 			SELECT CAST($1 AS BIGINT), CAST($2 AS BIGINT), CAST($3 AS BIGINT), CAST($4 AS BIGINT), CAST($5 AS TEXT), CAST($6 AS DOUBLE PRECISION)
 			WHERE NOT EXISTS (
@@ -171,6 +173,12 @@ func (db *DB) recordCodexWeeklyQuota(ctx context.Context, item quotaObservation)
 			)
 			ON CONFLICT (account_id, observed_at) DO NOTHING`,
 			item.account, item.generation, item.at, item.reset, item.plan, item.used, item.at-item.at%60)
+		if err == nil && item.account == db.adaptiveQuotaAccount {
+			if n, e := result.RowsAffected(); e == nil && n > 0 {
+				liveupdates.Publish(liveupdates.Usage, 0)
+				liveupdates.PublishImmediate(liveupdates.Usage, 0)
+			}
+		}
 		return err
 	})
 }

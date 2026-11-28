@@ -431,18 +431,28 @@ func (db *DB) AdaptiveCodexQuotaProbeDue(ctx context.Context, now time.Time) (bo
 	}
 	s, stored, err := db.loadAdaptiveQuota(ctx)
 	if err != nil || stored == "" || s.Anchor.At == 0 ||
-		now.Unix()-s.Last.At < 90 || now.Unix() >= s.Last.Reset || s.Last.Used >= 100 {
+		now.Unix()-s.Last.At < 30 || now.Unix() >= s.Last.Reset || s.Last.Used >= 100 {
 		return false, err
 	}
 	readings, err := db.adaptiveQuotaReadings(ctx, s.Last.At, now.Unix())
-	if err != nil || len(readings) > 0 {
+	if err != nil {
 		return false, err
+	}
+	if len(readings) > 0 {
+		r := readings[len(readings)-1]
+		if r.plan != adaptiveQuotaPlan || now.Unix()-r.at < 30 || r.used >= 100 || r.reset <= now.Unix() {
+			return false, nil
+		}
+		s.Last = adaptiveQuotaReading{r.at, r.reset, r.generation, r.used}
 	}
 	cost, err := db.adaptiveQuotaTailCost(ctx, s, time.Unix(s.Last.At, 0), now)
 	threshold := 4.0
 	if db.adaptiveQuotaLocal {
 		// Sample active shared traffic before a whole point is spent so the
 		// last-old / first-new bracket is narrower than the regular poll.
+		if now.Unix()-s.Last.At >= 120 && cost > 0 {
+			return true, err
+		}
 		threshold = 0.25
 	}
 	return err == nil && cost/s.rate() >= threshold, err
@@ -465,7 +475,7 @@ func (db *DB) adaptiveQuotaStatus(ctx context.Context, s adaptiveQuotaState, now
 	} else if s.CycleSeeded {
 		status.Phase = "cycle"
 	}
-	if db.GetUsageLogMode() == UsageLogModeFull && s.Anchor.At > 0 {
+	if db.GetUsageLogMode() == UsageLogModeFull && s.Anchor.At > 0 && s.rate() > 0 {
 		anchor, err := db.adaptiveQuotaProjectionAt(ctx, s)
 		if err != nil {
 			return nil, err

@@ -82,6 +82,19 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 			}
 		}
 	}
+	// Show the gateway reading immediately. Only the calibration worker waits
+	// for the request ledger to settle before using the reading for fitting.
+	latest, err := db.adaptiveQuotaReadings(ctx, max(s.Last.At, now.Add(-adaptiveQuotaWeek).Unix()), now.Unix())
+	if err != nil {
+		return err
+	}
+	if len(latest) > 0 {
+		r := latest[len(latest)-1]
+		if r.plan == adaptiveQuotaPlan {
+			s.Last = adaptiveQuotaReading{r.at, r.reset, r.generation, r.used}
+			s.Anchor = s.Last
+		}
+	}
 	start, end := s.currentCycle(now)
 	group.Models = []UsageModelStat{}
 	if start.IsZero() {
@@ -171,7 +184,7 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 			if !ok {
 				continue
 			}
-			if group.Adaptive != nil && !req.at.Before(group.Adaptive.projectionAt) {
+			if group.Adaptive != nil && group.Adaptive.USDPerPercent > 0 && !req.at.Before(group.Adaptive.projectionAt) {
 				value := req.cost / group.Adaptive.USDPerPercent
 				tails[i] += value
 				tailTotal += value
