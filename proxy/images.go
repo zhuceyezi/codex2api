@@ -959,23 +959,14 @@ var imageIntentPositivePhrases = []string{
 	"make this image",
 }
 
-// stripResponsesImageGenerationTool 移除请求体中的 image_generation 工具及指向它的
-// tool_choice。仅在 WebSocket 上游模式下使用：此时 body 中的 image_generation 工具
-// 要么是 PrepareResponsesBody 自动注入的，要么是客户端无差别注入的（issue #304）——
-// 两者都未表达真实生图意图（真实意图已被 rawResponsesBodyShouldForceHTTPForImageGeneration
-// 判定为强制 HTTP，不会走到这里）。移除后可防止模型自主调用图片工具产生大体积数据导致
-// WS 流卡死（issue #220）。
-//
-// 它是 stripResponsesImageGenerationCapabilities 的别名（后者是能力剥离的完整实现，
-// 额外覆盖 namespace image_gen 与 Responses Lite 内嵌声明）；WS 路径沿用此名保持语义。
+// stripResponsesImageGenerationTool removes the hosted image tool on upstream
+// WebSocket connections to avoid large image events (issue #220). Codex's
+// image_gen namespace invokes the Images API separately from the model stream.
 func stripResponsesImageGenerationTool(body []byte) []byte {
-	return stripResponsesImageGenerationCapabilities(body)
+	return stripResponsesImageGenerationCapabilities(body, false)
 }
 
-// stripImageGenerationToolsFromArray 从工具数组里剔除图片能力声明：扁平的
-// {"type":"image_generation"} 与 namespace 形式 {"type":"namespace","name":"image_gen"}。
-// 返回保留下来的工具及是否发生过移除。
-func stripImageGenerationToolsFromArray(tools []gjson.Result) ([]interface{}, bool) {
+func stripImageGenerationToolsFromArray(tools []gjson.Result, stripClientImageGen bool) ([]interface{}, bool) {
 	kept := make([]interface{}, 0, len(tools))
 	removed := false
 	for _, tool := range tools {
@@ -984,7 +975,7 @@ func stripImageGenerationToolsFromArray(tools []gjson.Result) ([]interface{}, bo
 			removed = true
 			continue
 		}
-		if toolType == "namespace" && strings.TrimSpace(tool.Get("name").String()) == "image_gen" {
+		if stripClientImageGen && toolType == "namespace" && strings.TrimSpace(tool.Get("name").String()) == "image_gen" {
 			removed = true
 			continue
 		}
@@ -993,19 +984,12 @@ func stripImageGenerationToolsFromArray(tools []gjson.Result) ([]interface{}, bo
 	return kept, removed
 }
 
-// stripResponsesImageGenerationCapabilities 剥离请求体里的 Codex 图片工具能力声明，
-// 保留 shell/function/apply_patch/MCP/web search 等其他工具，把请求当作普通文本请求
-// 继续转发（issue #411 的 strip 策略；同时也是 WS 防大体积卡死路径的实现）。覆盖：
-//  1. 顶层 tools[] 移除 {"type":"image_generation"} 与 namespace {"name":"image_gen"}。
-//  2. Responses Lite 的 input[].additional_tools.tools[] 做同样过滤；若过滤后该载体
-//     工具列表为空则移除整个 additional_tools 项。
-//  3. 仅当 tool_choice 明确指向 image_generation / image_gen 时删除它；"auto" 及其他
-//     工具选择保持不变。
-//  4. 清理网关自己追加的图片桥接 instructions，保留用户自带的 instructions 内容。
-func stripResponsesImageGenerationCapabilities(body []byte) []byte {
+// stripResponsesImageGenerationCapabilities removes hosted image generation from
+// both tool lists. An API key with the strip policy also removes client ImageGen.
+func stripResponsesImageGenerationCapabilities(body []byte, stripClientImageGen bool) []byte {
 	// 1. 顶层 tools[]
 	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && tools.IsArray() {
-		if kept, removed := stripImageGenerationToolsFromArray(tools.Array()); removed {
+		if kept, removed := stripImageGenerationToolsFromArray(tools.Array(), stripClientImageGen); removed {
 			if len(kept) == 0 {
 				body, _ = sjson.DeleteBytes(body, "tools")
 			} else {
@@ -1016,7 +1000,7 @@ func stripResponsesImageGenerationCapabilities(body []byte) []byte {
 
 	// 2. Responses Lite: only inspect matching carriers. Ordinary conversation
 	// items stay opaque, including when a different carrier must be rewritten.
-	body = stripResponsesInputImageTools(body)
+	body = stripResponsesInputImageTools(body, stripClientImageGen)
 
 	// 3. tool_choice：仅删显式指向图片工具的选择
 	if choice := gjson.GetBytes(body, "tool_choice"); choice.Exists() {
@@ -1029,7 +1013,7 @@ func stripResponsesImageGenerationCapabilities(body []byte) []byte {
 				target = strings.TrimSpace(choice.Get("name").String())
 			}
 		}
-		if strings.EqualFold(target, "image_generation") || strings.EqualFold(target, "image_gen") {
+		if strings.EqualFold(target, "image_generation") || (stripClientImageGen && strings.EqualFold(target, "image_gen")) {
 			body, _ = sjson.DeleteBytes(body, "tool_choice")
 		}
 	}
@@ -1048,7 +1032,7 @@ func stripResponsesImageGenerationCapabilities(body []byte) []byte {
 	return body
 }
 
-func stripResponsesInputImageTools(body []byte) []byte {
+func stripResponsesInputImageTools(body []byte, stripClientImageGen bool) []byte {
 	// The wildcard admits whitespace around the type, matching the existing
 	// TrimSpace policy, and decodes JSON escapes. It returns only a candidate
 	// carrier rather than copying the entire input just to learn none exists.
@@ -1069,7 +1053,7 @@ func stripResponsesInputImageTools(body []byte) []byte {
 		if !nested.IsArray() {
 			continue
 		}
-		kept, removed := stripImageGenerationToolsFromArray(nested.Array())
+		kept, removed := stripImageGenerationToolsFromArray(nested.Array(), stripClientImageGen)
 		if !removed {
 			continue
 		}

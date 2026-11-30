@@ -3448,6 +3448,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	codexDirect.Use(auth)
 	codexDirect.POST("/responses", h.RecordModelRequest, h.Responses)
 	codexDirect.GET("/responses", h.ResponsesWebSocket)
+	codexDirect.POST("/images/generations", h.RecordModelRequest, h.ImagesGenerations)
+	codexDirect.POST("/images/edits", h.RecordModelRequest, h.ImagesEdits)
 	codexDirect.GET("/models", h.CodexModelsManifestHandler)
 	codexDirect.POST("/alpha/search", h.RecordModelRequest, h.CodexAlphaSearchHandler)
 	codexDirect.POST("/realtime/calls", h.RecordModelRequest, h.LiveCreate)
