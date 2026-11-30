@@ -1673,9 +1673,15 @@ function LocalCodexTypeBadges({ metadata }: { metadata?: LocalCodexRequestMetada
 
 function UsageReasoningEffort({ log }: { log: UsageLog }) {
   const { t } = useTranslation()
-  if (!isLocalCodexReport(log)) return <ReasoningEffortBadge effort={log.reasoning_effort} effectiveEffort={log.effective_reasoning_effort} />
-  const requested = log.local_request_metadata?.reasoning_effort?.trim()
-  const effective = log.local_request_metadata?.effective_reasoning_effort?.trim()
+  const localReport = isLocalCodexReport(log)
+  const source = localReport ? log.local_request_metadata : log
+  const displayEffort = (effort?: string) => {
+    const value = effort?.trim()
+    return log.ultra && value?.toLowerCase() === 'ultra' ? 'xhigh' : value
+  }
+  const requested = displayEffort(source?.reasoning_effort)
+  const effective = displayEffort(source?.effective_reasoning_effort)
+  if (!localReport) return <ReasoningEffortBadge effort={requested} effectiveEffort={effective} />
   if (!requested && !effective) return null
   return (
     <ReasoningEffortBadge
