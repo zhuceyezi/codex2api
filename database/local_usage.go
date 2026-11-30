@@ -10,6 +10,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const localUsageUltraEffort = "ultra"
+
 // RecordLocalUsage acknowledges reports only once the IDs, logs and rollups are durable.
 func (db *DB) RecordLocalUsage(ctx context.Context, events []localusage.Event) error {
 	return db.RecordLocalUsageBatch(ctx, localusage.Batch{Events: events})
@@ -82,6 +84,7 @@ func (db *DB) recordLocalUsage(ctx context.Context, batch localusage.Batch, clie
 		}
 		if m != nil {
 			entry.ReasoningEffort, entry.EffectiveReasoningEffort = m.ReasoningEffort, m.EffectiveReasoningEffort
+			entry.Ultra = m.ReasoningEffort == localUsageUltraEffort || m.EffectiveReasoningEffort == localUsageUltraEffort
 			entry.ServiceTier, entry.ActualServiceTier, entry.RequestedServiceTier = m.Speed, m.Speed, m.RequestedSpeed
 			if m.DurationMs != nil {
 				entry.DurationMs = int(*m.DurationMs)

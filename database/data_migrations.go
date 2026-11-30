@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/codex2api/internal/localusage"
 	"github.com/codex2api/internal/openaiidentity"
 )
 
@@ -30,6 +31,7 @@ const (
 	// 识别的记录；不把混合分组或历史不明请求强行改写成 Claude。
 	dataMigrationClaudeProviderV1 = "20260829_claude_provider_backfill_v1"
 	dataMigrationDaybreakUsageV1  = "20260926_daybreak_usage_program_v1"
+	dataMigrationLocalUsageUltra  = "20261201_local_usage_ultra_v1"
 	dataMigrationTimeout          = 5 * time.Minute
 )
 
@@ -64,7 +66,19 @@ func (db *DB) runDataMigrations(ctx context.Context) error {
 	if err := db.runDataMigrationOnce(ctx, dataMigrationClaudeProviderV1, db.backfillClaudeProviderData); err != nil {
 		return err
 	}
-	return db.runDataMigrationOnce(ctx, dataMigrationDaybreakUsageV1, db.backfillDaybreakUsageProgram)
+	if err := db.runDataMigrationOnce(ctx, dataMigrationDaybreakUsageV1, db.backfillDaybreakUsageProgram); err != nil {
+		return err
+	}
+	return db.runDataMigrationOnce(ctx, dataMigrationLocalUsageUltra, db.backfillLocalUsageUltra)
+}
+
+func (db *DB) backfillLocalUsageUltra(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE usage_logs SET ultra = true
+		WHERE inbound_endpoint = $1 AND NOT COALESCE(ultra, false)
+		  AND (reasoning_effort = $2 OR effective_reasoning_effort = $2)`,
+		localusage.Endpoint, localUsageUltraEffort)
+	return err
 }
 
 // classifyAccountGroupChannels 把成员清一色是 Grok 账号的存量分组归到 grok 渠道。
