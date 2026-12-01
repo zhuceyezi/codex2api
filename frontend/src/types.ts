@@ -3550,6 +3550,7 @@ export interface UsageQuotaPlan {
     observed_at: ISODateString
     resets_at: ISODateString
     estimated_used_percent?: number
+    model_rates?: UsageQuotaModelRate[]
   }
   source?: 'codex-local'
   pool_id?: string
@@ -3562,6 +3563,15 @@ export interface UsageQuotaPlan {
   usd_per_percent?: number
   daily_rates?: UsageQuotaDailyRate[]
   models: UsageModelStat[]
+}
+
+export interface UsageQuotaModelRate {
+  model: string
+  speed: string
+  usd_per_percent: number
+  multiplier: number
+  samples: number
+  reference?: boolean
 }
 
 export interface UsageQuotaDailyRate {

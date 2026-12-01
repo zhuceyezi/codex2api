@@ -406,24 +406,21 @@ func (db *DB) adaptiveQuotaProjectionAt(ctx context.Context, s adaptiveQuotaStat
 	return time.Unix(at, 0).UTC(), err
 }
 
-func (db *DB) adaptiveQuotaTailCost(ctx context.Context, s adaptiveQuotaState, start, now time.Time) (float64, error) {
-	var cost float64
+func (db *DB) adaptiveQuotaSpendScope() string {
 	scope := "(u.account_id=$1 AND u.credential_generation=$2 AND u.quota_plan='prolite')"
 	if db.adaptiveQuotaLocal {
-		scope = fmt.Sprintf("(%s OR (u.inbound_endpoint='%s' AND COALESCE(u.quota_plan,'') IN ('','prolite')))", scope, localusage.Endpoint)
+		return fmt.Sprintf("(%s OR (u.inbound_endpoint='%s' AND COALESCE(u.quota_plan,'') IN ('','prolite')))", scope, localusage.Endpoint)
 	}
+	return scope
+}
+
+func (db *DB) adaptiveQuotaTailCost(ctx context.Context, s adaptiveQuotaState, start, now time.Time) (float64, error) {
+	var cost float64
 	err := db.conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(u.account_billed),0) FROM usage_logs u
-		WHERE `+scope+` AND u.channel='codex'
+		WHERE `+db.adaptiveQuotaSpendScope()+` AND u.channel='codex'
 			AND u.status_code>=200 AND u.status_code<300 AND TRIM(COALESCE(u.internal_reason,''))=''
 			AND u.created_at>=$3 AND u.created_at<$4`,
 		db.adaptiveQuotaAccount, s.Last.Generation, db.timeArg(start), db.timeArg(now)).Scan(&cost)
-	if err != nil || !db.adaptiveQuotaLocal {
-		return cost, err
-	}
-	local, err := db.unpricedLocalQuotaRequests(ctx, start, now, UsageLogFilter{}, "0", true)
-	for _, req := range local {
-		cost += req.cost
-	}
 	return cost, err
 }
 
@@ -436,6 +433,9 @@ func (db *DB) adaptiveQuotaStatus(ctx context.Context, s adaptiveQuotaState, now
 		projectionAt: observedAt, RateEditable: db.adaptiveQuotaLocal && s.SharedFit != nil,
 		Phase: "baseline", USDPerPercent: s.rate(), ObservedPercent: s.Last.Used,
 		ObservedAt: observedAt, ResetsAt: time.Unix(s.Last.Reset, 0).UTC(),
+	}
+	if db.adaptiveQuotaLocal && s.SharedFit != nil {
+		status.ModelRates = s.SharedFit.ModelRates
 	}
 	if s.Trial != nil {
 		status.Phase = "provisional"
@@ -450,11 +450,23 @@ func (db *DB) adaptiveQuotaStatus(ctx context.Context, s adaptiveQuotaState, now
 			return nil, err
 		}
 		status.projectionAt = anchor
-		cost, err := db.adaptiveQuotaTailCost(ctx, s, anchor, now)
-		if err != nil {
-			return nil, err
+		var tail float64
+		if db.adaptiveQuotaLocal {
+			spend, err := db.sharedQuotaSpend(ctx, s, anchor, now)
+			if err != nil {
+				return nil, err
+			}
+			for _, group := range spend {
+				tail += group.USD / sharedQuotaModelRate(status.ModelRates, group.sharedQuotaGroup, s.rate())
+			}
+		} else {
+			cost, err := db.adaptiveQuotaTailCost(ctx, s, anchor, now)
+			if err != nil {
+				return nil, err
+			}
+			tail = cost / s.rate()
 		}
-		estimated := min(100, s.Last.Used+cost/s.rate())
+		estimated := min(100, s.Last.Used+tail)
 		status.EstimatedUsed = &estimated
 	}
 	return status, nil

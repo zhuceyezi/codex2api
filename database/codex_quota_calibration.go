@@ -26,12 +26,13 @@ var quotaHistoryLocation = time.FixedZone("UTC+8", 8*60*60)
 type AdaptiveQuotaStatus struct {
 	RateEditable    bool `json:"rate_editable,omitempty"`
 	projectionAt    time.Time
-	Phase           string    `json:"phase"`
-	USDPerPercent   float64   `json:"usd_per_percent"`
-	ObservedPercent float64   `json:"observed_percent"`
-	ObservedAt      time.Time `json:"observed_at"`
-	ResetsAt        time.Time `json:"resets_at"`
-	EstimatedUsed   *float64  `json:"estimated_used_percent,omitempty"`
+	Phase           string                `json:"phase"`
+	USDPerPercent   float64               `json:"usd_per_percent"`
+	ObservedPercent float64               `json:"observed_percent"`
+	ObservedAt      time.Time             `json:"observed_at"`
+	ResetsAt        time.Time             `json:"resets_at"`
+	ModelRates      []UsageQuotaModelRate `json:"model_rates,omitempty"`
+	EstimatedUsed   *float64              `json:"estimated_used_percent,omitempty"`
 }
 
 type UsageQuotaPlan struct {

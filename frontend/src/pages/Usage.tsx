@@ -27,7 +27,7 @@ import { useDataLoader } from '../hooks/useDataLoader'
 import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { useToast } from '../hooks/useToast'
 import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from '../hooks/usePersistedPageSize'
-import type { APIKeyRow, LocalCodexRequestMetadata, LocalCodexSpeed, OpsErrorSummary, SystemSettings, UsageAPIKeyStat, UsageEndpointStat, UsageFeatureStats, UsageLog, UsageModelStat, UsageQuotaPlan, UsageStats, PromptFilterLog, PromptPolicyIncidentDetailResponse } from '../types'
+import type { APIKeyRow, LocalCodexRequestMetadata, LocalCodexSpeed, OpsErrorSummary, SystemSettings, UsageAPIKeyStat, UsageEndpointStat, UsageFeatureStats, UsageLog, UsageModelStat, UsageQuotaModelRate, UsageQuotaPlan, UsageStats, PromptFilterLog, PromptPolicyIncidentDetailResponse } from '../types'
 import { cn, formatCompactEmail } from '../lib/utils'
 import { formatUsageNumber as formatTokens } from '../lib/usageFormat'
 import { buildModelShareData, formatSharePercent, type ModelShareMetric } from '../lib/usageInsights'
@@ -727,6 +727,50 @@ function QuotaRateTrendPanel({ plans }: { plans: UsageQuotaPlan[] }) {
   )
 }
 
+function QuotaModelRates({ rates = [] }: { rates?: UsageQuotaModelRate[] }) {
+  const { t, i18n } = useTranslation()
+  const multiplier = new Intl.NumberFormat(i18n.language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const speedNames: Record<string, string> = {
+    standard: t('usage.modelQuotaSpeedStandard'),
+    fast: 'Fast',
+    ultrafast: 'Ultrafast',
+    flex: 'Flex',
+  }
+
+  return (
+    <section className="usage-quota-model-rates">
+      <h4>{t('usage.modelQuotaMultipliers')}</h4>
+      <p>{t('usage.modelQuotaMultiplierNote')}</p>
+      <div className="usage-quota-model-rates-scroll">
+        {rates.length > 0 ? (
+          <table aria-label={t('usage.modelQuotaMultipliers')}>
+            <thead>
+              <tr>
+                <th scope="col">{t('usage.tableModel')}</th>
+                <th scope="col">{t('usage.modelQuotaSpeed')}</th>
+                <th scope="col">{t('usage.modelQuotaMultiplier')}</th>
+                <th scope="col">{t('usage.quotaRateTrendUnit')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rates.map((rate) => (
+                <tr key={`${rate.model}:${rate.speed}`}>
+                  <th scope="row">{rate.model}</th>
+                  <td>{speedNames[rate.speed] ?? rate.speed}</td>
+                  <td title={t('usage.modelQuotaSamples', { count: rate.samples })}>
+                    {multiplier.format(rate.multiplier)}×{rate.reference && <span> · {t('usage.modelQuotaReference')}</span>}
+                  </td>
+                  <td>{formatCostCardValue(rate.usd_per_percent)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : <p>{t('usage.modelQuotaMultipliersPending')}</p>}
+      </div>
+    </section>
+  )
+}
+
 function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers, onRateSaved }: {
   onRateSaved: () => Promise<unknown>
   quotaPlans?: UsageQuotaPlan[]
@@ -784,10 +828,7 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers, onRateS
         accent="blue"
         icon={<BarChart3 />}
         title={t('usage.modelStatsTitle')}
-        description={isQuota && cycleStart && cycleEnd ? t('usage.modelQuotaCycleRange', {
-          start: formatBeijingTime(cycleStart),
-          end: formatBeijingTime(cycleEnd),
-        }) : t('usage.modelStatsDesc')}
+        description={t('usage.modelStatsDesc')}
         trailing={stats.length > 0 || plan ? (
           <div className="usage-metric-toggle" role="group" aria-label={t('usage.modelPieTitle')}>
             {metrics.map((value) => (
@@ -847,6 +888,12 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers, onRateS
             </>
           )}
         </div>
+      )}
+      {isQuota && cycleStart && cycleEnd && (
+        <p className="mb-3 text-xs text-muted-foreground">{t('usage.modelQuotaCycleRange', {
+          start: formatBeijingTime(cycleStart),
+          end: formatBeijingTime(cycleEnd),
+        })}</p>
       )}
       {isQuota && adaptive?.rate_editable && rateDraft !== null && (
         <form className="mb-4 flex flex-wrap items-end gap-2" onSubmit={async (event) => {
@@ -945,6 +992,7 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers, onRateS
           )}
         </>
       )}
+      {isQuota && adaptive?.rate_editable && <QuotaModelRates rates={adaptive.model_rates} />}
     </PanelShell>
   )
 }

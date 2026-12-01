@@ -100,6 +100,7 @@ func localUsageQuotaPlan() string {
 
 type unpricedLocalQuotaRequest struct {
 	model      string
+	speed      string
 	tokens     int64
 	at         time.Time
 	cost, rate float64
@@ -137,7 +138,7 @@ func (db *DB) unpricedLocalQuotaRequests(ctx context.Context, start, end time.Ti
 		log.LocalRequestMetadata = parseLocalRequestMetadata(metadata)
 		log.populateLocalAPIReference()
 		if log.LocalAPIReference != nil {
-			requests = append(requests, unpricedLocalQuotaRequest{log.Model, int64(log.TotalTokens), log.CreatedAt, log.LocalAPIReference.USD, rate})
+			requests = append(requests, unpricedLocalQuotaRequest{log.Model, log.LocalAPIReference.Speed, int64(log.TotalTokens), log.CreatedAt, log.LocalAPIReference.USD, rate})
 		}
 	}
 	return requests, rows.Err()
