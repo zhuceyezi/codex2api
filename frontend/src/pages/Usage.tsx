@@ -728,8 +728,7 @@ function QuotaRateTrendPanel({ plans }: { plans: UsageQuotaPlan[] }) {
 }
 
 function QuotaModelRates({ rates = [] }: { rates?: UsageQuotaModelRate[] }) {
-  const { t, i18n } = useTranslation()
-  const multiplier = new Intl.NumberFormat(i18n.language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const { t } = useTranslation()
   const speedNames: Record<string, string> = {
     standard: t('usage.modelQuotaSpeedStandard'),
     fast: 'Fast',
@@ -739,17 +738,16 @@ function QuotaModelRates({ rates = [] }: { rates?: UsageQuotaModelRate[] }) {
 
   return (
     <section className="usage-quota-model-rates">
-      <h4>{t('usage.modelQuotaMultipliers')}</h4>
-      <p>{t('usage.modelQuotaMultiplierNote')}</p>
+      <h4>{t('usage.modelQuotaRates')}</h4>
+      <p>{t('usage.modelQuotaRatesNote')}</p>
       <div className="usage-quota-model-rates-scroll">
         {rates.length > 0 ? (
-          <table aria-label={t('usage.modelQuotaMultipliers')}>
+          <table aria-label={t('usage.modelQuotaRates')}>
             <thead>
               <tr>
                 <th scope="col">{t('usage.tableModel')}</th>
                 <th scope="col">{t('usage.modelQuotaSpeed')}</th>
-                <th scope="col">{t('usage.modelQuotaMultiplier')}</th>
-                <th scope="col">{t('usage.quotaRateTrendUnit')}</th>
+                <th scope="col">{t('usage.modelQuotaRateColumn')}</th>
               </tr>
             </thead>
             <tbody>
@@ -758,14 +756,13 @@ function QuotaModelRates({ rates = [] }: { rates?: UsageQuotaModelRate[] }) {
                   <th scope="row">{rate.model}</th>
                   <td>{speedNames[rate.speed] ?? rate.speed}</td>
                   <td title={t('usage.modelQuotaSamples', { count: rate.samples })}>
-                    {multiplier.format(rate.multiplier)}×{rate.reference && <span> · {t('usage.modelQuotaReference')}</span>}
+                    {formatCostCardValue(rate.usd_per_percent)}
                   </td>
-                  <td>{formatCostCardValue(rate.usd_per_percent)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
-        ) : <p>{t('usage.modelQuotaMultipliersPending')}</p>}
+        ) : <p>{t('usage.modelQuotaRatesPending')}</p>}
       </div>
     </section>
   )

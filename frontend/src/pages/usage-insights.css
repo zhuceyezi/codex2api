@@ -155,5 +155,4 @@
 .usage-quota-model-rates th, .usage-quota-model-rates td { padding: 6px 4px; border-bottom: 1px solid var(--color-border); }
 .usage-quota-model-rates thead th { position: sticky; top: 0; background: var(--color-card); color: var(--color-muted-foreground); font-weight: 500; }
 .usage-quota-model-rates tbody th { overflow-wrap: anywhere; font-weight: 500; }
-.usage-quota-model-rates td:nth-last-child(-n+2), .usage-quota-model-rates thead th:nth-last-child(-n+2) { text-align: right; }
-.usage-quota-model-rates td span { color: var(--color-muted-foreground); }
+.usage-quota-model-rates td:last-child, .usage-quota-model-rates thead th:last-child { text-align: right; }

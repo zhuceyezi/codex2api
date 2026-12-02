@@ -3569,9 +3569,7 @@ export interface UsageQuotaModelRate {
   model: string
   speed: string
   usd_per_percent: number
-  multiplier: number
   samples: number
-  reference?: boolean
 }
 
 export interface UsageQuotaDailyRate {

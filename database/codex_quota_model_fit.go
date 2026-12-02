@@ -34,12 +34,8 @@ type sharedQuotaBlock struct {
 type UsageQuotaModelRate struct {
 	sharedQuotaGroup
 	USDPerPercent float64 `json:"usd_per_percent"`
-	Multiplier    float64 `json:"multiplier"`
 	Samples       int     `json:"samples"`
-	Reference     bool    `json:"reference,omitempty"`
 }
-
-var sharedQuotaReference = sharedQuotaGroup{Model: "gpt-6.2-astra", Speed: "standard"}
 
 // Match the API price used by account_billed. Local logs without speed
 // metadata use the same standard quote as the local usage reporter.
@@ -234,9 +230,6 @@ func quotaGroupsForFit(blocks []sharedQuotaBlock) ([]sharedQuotaGroup, map[share
 	}
 	sort.Slice(groups, func(i, j int) bool {
 		a, b := groups[i], groups[j]
-		if (a == sharedQuotaReference) != (b == sharedQuotaReference) {
-			return a == sharedQuotaReference
-		}
 		if coverage[a].usd != coverage[b].usd {
 			return coverage[a].usd > coverage[b].usd
 		}
@@ -254,7 +247,7 @@ func fitSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64) []UsageQu
 	}
 	split := len(blocks) * 2 / 3
 	groups, _ := quotaGroupsForFit(blocks[:split])
-	if len(groups) < 2 {
+	if len(groups) == 0 {
 		return nil
 	}
 	rows := quotaFitRows(blocks, groups)
@@ -280,8 +273,7 @@ func fitSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64) []UsageQu
 			return nil
 		}
 		result = append(result, UsageQuotaModelRate{
-			sharedQuotaGroup: group, USDPerPercent: 1 / rate, Multiplier: rate / rates[0],
-			Samples: counts[group], Reference: i == 0,
+			sharedQuotaGroup: group, USDPerPercent: 1 / rate, Samples: counts[group],
 		})
 	}
 	return result
