@@ -435,7 +435,7 @@ function UsageCostCell({ log, usdPerPercent }: { log: UsageLog; usdPerPercent?: 
   const local = isLocalCodexReport(log)
   const quotaCost = safeNumber(local ? (log.quota_plan ? (log.account_billed || log.local_api_reference?.usd) : log.local_quota_reference?.usd) : log.account_billed)
   if (quotaCost <= 0 ||
-      log.status_code >= 400 || log.request_state === 'running') {
+      log.status_code < 200 || log.status_code >= 300 || log.internal_reason?.trim() || log.request_state === 'running') {
     return <UsagePrice log={log} />
   }
   const percent = usdPerPercent && usdPerPercent > 0 ? quotaCost / usdPerPercent : undefined

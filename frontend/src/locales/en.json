@@ -2963,7 +2963,7 @@
     "modelQuotaPlan": "Plan",
     "modelQuotaRate": "≈ {{amount}} per 1%",
     "modelQuotaCollecting": "Collecting quota samples",
-    "quotaRateTrendTitle": "7-day quota · USD per 1%",
+    "quotaRateTrendTitle": "7-day quota · blended USD per 1%",
     "quotaRateTrendDesc": "Daily estimates from gateway observations by plan for up to 35 days (UTC+8). Today’s data is still updating.",
     "quotaRateTrendLatest": "Estimate for {{date}}",
     "quotaRateTrendChange": "{{change}} vs. {{date}}",

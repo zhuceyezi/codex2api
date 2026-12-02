@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/codex2api/internal/localusage"
@@ -24,6 +25,54 @@ func (s adaptiveQuotaState) currentCycle(now time.Time) (start, end time.Time) {
 		end = end.Add(adaptiveQuotaWeek)
 	}
 	return end.Add(-adaptiveQuotaWeek), end
+}
+
+// Reprice request estimates in the active shared cycle with the same rates
+// as the cycle summary. Closed cycles keep their recorded conversion rates.
+func (db *DB) applyCurrentSharedQuotaRates(ctx context.Context, logs []*UsageLog, now time.Time) error {
+	if !db.adaptiveQuotaLocal {
+		return nil
+	}
+	var state adaptiveQuotaState
+	var cycleStart, cycleEnd time.Time
+	for _, log := range logs {
+		local := log.InboundEndpoint == localusage.Endpoint
+		if log.Channel != UpstreamChannelCodex || log.QuotaPlan != adaptiveQuotaPlan ||
+			(!local && log.AccountID != db.adaptiveQuotaAccount) ||
+			log.StatusCode < 200 || log.StatusCode >= 300 || strings.TrimSpace(log.InternalReason) != "" {
+			continue
+		}
+		if cycleStart.IsZero() {
+			var err error
+			state, _, err = db.loadAdaptiveQuota(ctx)
+			if err != nil {
+				return err
+			}
+			cycleStart, cycleEnd = state.currentCycle(now)
+			if cycleStart.IsZero() || state.SharedFit == nil || len(state.SharedFit.ModelRates) == 0 || state.rate() <= 0 {
+				return nil
+			}
+		}
+		if log.CreatedAt.Before(cycleStart) || !log.CreatedAt.Before(cycleEnd) {
+			continue
+		}
+		model := log.EffectiveModel
+		if model == "" {
+			model = log.Model
+		}
+		tier := log.BillingServiceTier
+		if tier == "" {
+			tier = log.ActualServiceTier
+		}
+		if tier == "" {
+			tier = log.ServiceTier
+		}
+		if local && log.AccountBilled == 0 && log.LocalAPIReference != nil {
+			tier = log.LocalAPIReference.Speed
+		}
+		log.QuotaUSDPerPercent = sharedQuotaModelRate(state.SharedFit.ModelRates, quotaModelGroup(model, tier), state.rate())
+	}
+	return nil
 }
 
 // Seed once from the current window. A near-reset zero and a monotonic
@@ -126,19 +175,24 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 	fallbackParam := len(args) + 1
 	args = append(args, group.USDPerPercent)
 	throughReading, currentGeneration, tierSQL := "TRUE", "TRUE", "CAST('standard' AS TEXT)"
+	historyValue := "cost/COALESCE(NULLIF(rate,0),NULLIF(fallback_rate,0))"
+	rateSQL := db.adaptiveQuotaRateSQL()
+	hasModelRates := group.Adaptive != nil && len(group.Adaptive.ModelRates) > 0
+	if hasModelRates {
+		// Use the fitted rate for the whole current cycle. The official
+		// counter below still reconciles the estimated model shares.
+		tierSQL, historyValue, rateSQL = sharedQuotaTierSQL, "cost", "CAST(0 AS DOUBLE PRECISION)"
+	}
 	if group.Adaptive != nil {
 		args = append(args, db.timeArg(group.Adaptive.projectionAt), s.Last.Generation)
 		throughReading = fmt.Sprintf("u.created_at<$%d", len(args)-1)
 		currentGeneration = fmt.Sprintf("(u.credential_generation=$%d OR u.inbound_endpoint='%s')", len(args), localusage.Endpoint)
-		if len(group.Adaptive.ModelRates) > 0 {
-			tierSQL = sharedQuotaTierSQL
-		}
 	}
 	rows, err := db.conn.QueryContext(ctx, fmt.Sprintf(`
 		SELECT model, tier, COUNT(*), COALESCE(SUM(total_tokens),0), SUM(cost), SUM(user_cost),
 		       SUM(CASE WHEN status_code>=400 THEN 1 ELSE 0 END),
 		       COALESCE(SUM(CASE WHEN in_quota_pool AND status_code>=200 AND status_code<300 AND through_reading THEN
-		         cost/COALESCE(NULLIF(rate,0),NULLIF(fallback_rate,0)) ELSE 0 END),0),
+		         %s ELSE 0 END),0),
 		       COALESCE(SUM(CASE WHEN in_quota_pool AND status_code>=200 AND status_code<300 AND NOT through_reading AND current_generation THEN cost ELSE 0 END),0)
 		FROM (
 			SELECT %s AS model, %s AS tier, u.total_tokens, u.status_code, COALESCE(u.account_billed,0) AS cost,
@@ -146,7 +200,7 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 			       CAST($%d AS DOUBLE PRECISION) AS fallback_rate, %s AS through_reading, %s AS current_generation,
 			       %s AS in_quota_pool
 			FROM usage_logs u WHERE %s
-		) cycle_usage GROUP BY 1,2`, sharedQuotaModelSQL, tierSQL, db.adaptiveQuotaRateSQL(), fallbackParam, throughReading, currentGeneration, quotaScope, where), args...)
+		) cycle_usage GROUP BY 1,2`, historyValue, sharedQuotaModelSQL, tierSQL, rateSQL, fallbackParam, throughReading, currentGeneration, quotaScope, where), args...)
 	if err != nil {
 		return err
 	}
@@ -165,6 +219,9 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 		if group.Adaptive != nil && group.Adaptive.USDPerPercent > 0 {
 			rate := sharedQuotaModelRate(group.Adaptive.ModelRates, quotaModelGroup(item.Model, tier), group.Adaptive.USDPerPercent)
 			tail = tailCost / rate
+			if hasModelRates {
+				item.QuotaPercent /= rate
+			}
 		}
 		pastTotal += item.QuotaPercent
 		tailTotal += tail
@@ -190,7 +247,7 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 	rows.Close()
 
 	if db.adaptiveQuotaLocal && dim.AccountID == nil && dim.allowsEndpoint(localusage.Endpoint) {
-		requests, err := db.unpricedLocalQuotaRequests(ctx, start, through, dim, db.adaptiveQuotaRateSQL(), true)
+		requests, err := db.unpricedLocalQuotaRequests(ctx, start, through, dim, rateSQL, true)
 		if err != nil {
 			return err
 		}
@@ -199,14 +256,19 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 			if !ok {
 				continue
 			}
-			if group.Adaptive != nil && group.Adaptive.USDPerPercent > 0 && !req.at.Before(group.Adaptive.projectionAt) {
-				rate := sharedQuotaModelRate(group.Adaptive.ModelRates, quotaModelGroup(req.model, req.speed), group.Adaptive.USDPerPercent)
-				value := req.cost / rate
-				tails[i] += value
-				tailTotal += value
-				continue
-			}
 			rate := req.rate
+			if group.Adaptive != nil && group.Adaptive.USDPerPercent > 0 {
+				currentRate := sharedQuotaModelRate(group.Adaptive.ModelRates, quotaModelGroup(req.model, req.speed), group.Adaptive.USDPerPercent)
+				if !req.at.Before(group.Adaptive.projectionAt) {
+					value := req.cost / currentRate
+					tails[i] += value
+					tailTotal += value
+					continue
+				}
+				if hasModelRates {
+					rate = currentRate
+				}
+			}
 			if rate <= 0 {
 				rate = group.USDPerPercent
 			}

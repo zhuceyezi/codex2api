@@ -2964,7 +2964,7 @@
     "modelQuotaRate": "每 1% ≈ {{amount}}",
     "modelQuotaSamples": "{{count}} 个样本",
     "modelQuotaCollecting": "正在采集额度样本",
-    "quotaRateTrendTitle": "7 天额度 · 每 1% 对应多少美元",
+    "quotaRateTrendTitle": "7 天额度 · 综合换算率（美元 / 1%）",
     "quotaRateTrendDesc": "按套餐汇总网关观测，最多显示最近 35 天（北京时间）。当天数据仍在更新。",
     "quotaRateTrendLatest": "{{date}} 的估值",
     "quotaRateTrendChange": "较 {{date}} {{change}}",

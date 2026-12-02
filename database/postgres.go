@@ -6980,7 +6980,14 @@ func (db *DB) ListUsageLogsByTimeRangePaged(ctx context.Context, f UsageLogFilte
 		}
 		result.Logs = append(result.Logs, l)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if err := db.applyCurrentSharedQuotaRates(ctx, result.Logs, time.Now()); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // ListUsageLogsByFilter 按过滤条件查询请求日志，不分页，用于导出。
