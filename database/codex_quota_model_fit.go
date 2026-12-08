@@ -12,7 +12,6 @@ const (
 	sharedQuotaBlockPoints = 5
 	sharedQuotaFitBlocks   = 60
 	sharedQuotaMinBlocks   = 12
-	sharedQuotaMaxGroups   = 6
 )
 
 type sharedQuotaGroup struct {
@@ -27,6 +26,7 @@ type sharedQuotaSpend struct {
 
 type sharedQuotaBlock struct {
 	At     int64
+	Reset  int64
 	Points float64
 	Spend  []sharedQuotaSpend
 }
@@ -238,23 +238,32 @@ func quotaGroupsForFit(blocks []sharedQuotaBlock) ([]sharedQuotaGroup, map[share
 		}
 		return a.Speed < b.Speed
 	})
-	return groups[:min(len(groups), sharedQuotaMaxGroups, len(blocks)/4)], counts
+	return groups[:min(len(groups), len(blocks)/4)], counts
 }
 
-func fitSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64) []UsageQuotaModelRate {
+func fitMixedSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64) []UsageQuotaModelRate {
 	if len(blocks) < sharedQuotaMinBlocks {
 		return nil
 	}
-	split := len(blocks) * 2 / 3
-	groups, _ := quotaGroupsForFit(blocks[:split])
+	// Distribute validation blocks through the history so a model launched
+	// recently can have samples on both sides of the fit.
+	var training, validation []sharedQuotaBlock
+	for i, block := range blocks {
+		if (len(blocks)-1-i)%3 == 0 {
+			validation = append(validation, block)
+		} else {
+			training = append(training, block)
+		}
+	}
+	groups, _ := quotaGroupsForFit(training)
 	if len(groups) == 0 {
 		return nil
 	}
 	rows := quotaFitRows(blocks, groups)
-	trainBaseline := quotaFitCoefficients(quotaFitRows(blocks[:split], nil), 0)[0]
-	train := quotaFitCoefficients(rows[:split], trainBaseline)
+	trainBaseline := quotaFitCoefficients(quotaFitRows(training, nil), 0)[0]
+	train := quotaFitCoefficients(quotaFitRows(training, groups), trainBaseline)
 	var flatError, splitError float64
-	for _, row := range rows[split:] {
+	for _, row := range quotaFitRows(validation, groups) {
 		flatError += math.Abs(row.points - row.total*trainBaseline)
 		splitError += math.Abs(row.points - quotaFitPrediction(row, train, trainBaseline))
 	}
@@ -277,4 +286,65 @@ func fitSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64) []UsageQu
 		})
 	}
 	return result
+}
+
+func fitSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64, reset int64) []UsageQuotaModelRate {
+	rates := fitMixedSharedQuotaModels(blocks, fallback)
+	type modelEvidence struct {
+		reset       int64
+		usd, points float64
+		samples     int
+	}
+	evidence := make(map[sharedQuotaGroup]modelEvidence)
+	for _, block := range blocks {
+		total := sharedQuotaTotal(block.Spend)
+		for _, cost := range block.Spend {
+			if cost.USD < .95*total {
+				continue
+			}
+			points := block.Points
+			for _, other := range block.Spend {
+				if other.sharedQuotaGroup != cost.sharedQuotaGroup {
+					points -= other.USD / sharedQuotaModelRate(rates, other.sharedQuotaGroup, 1/fallback)
+				}
+			}
+			// A nearly single-model block can calibrate a new model without
+			// borrowing a coefficient from older models. Keep mixed blocks
+			// whose small spend share still accounts for substantial points
+			// in the joint fit only.
+			if points < .8*block.Points {
+				break
+			}
+			sample := evidence[cost.sharedQuotaGroup]
+			if sample.reset != block.Reset {
+				sample = modelEvidence{reset: block.Reset}
+			}
+			sample.usd += cost.USD
+			sample.points += points
+			sample.samples++
+			evidence[cost.sharedQuotaGroup] = sample
+			break
+		}
+	}
+	for i, rate := range rates {
+		if sample, ok := evidence[rate.sharedQuotaGroup]; ok {
+			if sample.reset == reset {
+				rates[i].USDPerPercent = sample.usd / sample.points
+				rates[i].Samples = sample.samples
+			}
+			delete(evidence, rate.sharedQuotaGroup)
+		}
+	}
+	for group, sample := range evidence {
+		rates = append(rates, UsageQuotaModelRate{
+			sharedQuotaGroup: group, USDPerPercent: sample.usd / sample.points, Samples: sample.samples,
+		})
+	}
+	sort.Slice(rates, func(i, j int) bool {
+		if rates[i].Model != rates[j].Model {
+			return rates[i].Model < rates[j].Model
+		}
+		return rates[i].Speed < rates[j].Speed
+	})
+	return rates
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/codex2api/internal/liveupdates"
 )
 
-const sharedQuotaFitVersion = 6
+const sharedQuotaFitVersion = 7
 
 type sharedQuotaFit struct {
 	Version    int
@@ -73,8 +73,9 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 		var seedAt int64
 		if s.SharedFit != nil {
 			previouslyProcessed = s.Last.At
+			seedAt = s.SharedFit.SeedAt
 			if s.SharedFit.JumpLoss != nil {
-				seedAt = s.SharedFit.JumpLoss.SeedAt
+				seedAt = max(seedAt, s.SharedFit.JumpLoss.SeedAt)
 			}
 		}
 		// Backfill the same blocks and rates the worker builds for live data.
@@ -100,7 +101,7 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 	fit := s.SharedFit
 	for _, r := range readings {
 		last := s.Last
-		sameCycle := fit.Plateau.At > 0 && r.at < last.Reset && r.reset >= last.Reset-adaptiveResetToleranceSeconds && r.reset <= last.Reset+adaptiveResetToleranceSeconds
+		sameCycle := last.At > 0 && r.at < last.Reset && r.reset >= last.Reset-adaptiveResetToleranceSeconds && r.reset <= last.Reset+adaptiveResetToleranceSeconds
 		if sameCycle {
 			r.reset = last.Reset
 		}
@@ -111,20 +112,28 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 			fit.Plateau, fit.Pending = adaptiveQuotaReading{}, sharedQuotaBlock{}
 			s.Anchor = adaptiveQuotaReading{}
 			continue
-		case !sameCycle || r.generation != last.Generation || r.used < last.Used || fit.Plateau.At < fit.SeedAt:
+		case !sameCycle || r.generation != last.Generation || r.used < last.Used || (fit.Plateau.At > 0 && fit.Plateau.At < fit.SeedAt):
 			fit.Plateau, fit.Pending = next, sharedQuotaBlock{}
 			continue
+		case r.at-last.At > int64(quotaMaxIdleGap/time.Second):
+			// A gap inside a plateau makes its next jump unsuitable for
+			// calibration. The next observed jump starts a fresh interval.
+			fit.Pending = sharedQuotaBlock{}
+			if r.used != last.Used {
+				fit.Plateau = next
+			} else {
+				fit.Plateau.At = 0
+			}
+			continue
 		case r.used == fit.Plateau.Used:
+			continue
+		case fit.Plateau.At == 0:
+			fit.Plateau = next
 			continue
 		}
 
 		plateau := fit.Plateau
 		fit.Plateau = next
-		// Avoid assigning long gaps or unrecorded transitions to the ledger.
-		if r.at-plateau.At > int64(quotaMaxSampleSpan/time.Second) {
-			fit.Pending = sharedQuotaBlock{}
-			continue
-		}
 		end := time.Unix(r.at, 0)
 		recentStart := max(plateau.At, r.at-int64(quotaMaxIdleGap/time.Second))
 		recent, err := db.sharedQuotaSpend(ctx, s, time.Unix(recentStart, 0), end)
@@ -153,7 +162,7 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 
 		completed := fit.Pending
 		fit.Pending = sharedQuotaBlock{}
-		fit.Blocks = append(fit.Blocks, sharedQuotaBlock{At: next.At, Points: completed.Points, Spend: completed.Spend})
+		fit.Blocks = append(fit.Blocks, sharedQuotaBlock{At: next.At, Reset: next.Reset, Points: completed.Points, Spend: completed.Spend})
 		first := max(0, len(fit.Blocks)-sharedQuotaFitBlocks)
 		for fit.Blocks[first].At < next.At-quotaCalibrationDays*24*60*60 {
 			first++
@@ -163,7 +172,7 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 			s.Confirmed = 1 / quotaFitCoefficients(quotaFitRows(fit.Blocks, nil), 0)[0]
 			s.Calibrated = true
 		}
-		fit.ModelRates = fitSharedQuotaModels(fit.Blocks, 1/s.Confirmed)
+		fit.ModelRates = fitSharedQuotaModels(fit.Blocks, 1/s.Confirmed, next.Reset)
 		day := end.In(quotaHistoryLocation).Format(time.DateOnly)
 		if len(s.DailyRates) == 0 || s.DailyRates[len(s.DailyRates)-1].Date != day {
 			s.DailyRates = append(s.DailyRates, UsageQuotaDailyRate{Date: day})
