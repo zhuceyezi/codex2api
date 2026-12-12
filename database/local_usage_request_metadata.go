@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"strings"
@@ -98,7 +99,20 @@ func localUsageQuotaPlan() string {
 	return strings.ToLower(strings.TrimSpace(os.Getenv("CODEX_LOCAL_USAGE_QUOTA_PLAN")))
 }
 
-type unpricedLocalQuotaRequest struct {
+// A new model can start on fallback prices before its own card is synced.
+// Use a consistent API reference for local quota estimates without changing
+// the historical account or user charges.
+func discoveredQuotaPrices() map[string]ModelPricingOverride {
+	prices := make(map[string]ModelPricingOverride)
+	for key, price := range currentModelPricingOverrides() {
+		if price.Input > 0 && price.Output > 0 && discoveredGPTPricingKey(key) == key {
+			prices[key] = price
+		}
+	}
+	return prices
+}
+
+type localQuotaAdjustment struct {
 	model      string
 	speed      string
 	tokens     int64
@@ -106,29 +120,38 @@ type unpricedLocalQuotaRequest struct {
 	cost, rate float64
 }
 
-func (db *DB) unpricedLocalQuotaRequests(ctx context.Context, start, end time.Time, dim UsageLogFilter, rateSQL string, shared bool) ([]unpricedLocalQuotaRequest, error) {
+func (db *DB) localQuotaAdjustments(ctx context.Context, start, end time.Time, dim UsageLogFilter, rateSQL string, shared bool) ([]localQuotaAdjustment, error) {
 	where, args := db.usageSpanWhere("u.created_at", usageTimeSpan{start, end}, nil)
 	where, args = usageStatsFilterWhere(where, args, UpstreamChannelCodex, dim)
+	adjust := "COALESCE(u.account_billed, 0)=0"
 	if shared {
+		var params []string
+		for model := range discoveredQuotaPrices() {
+			args = append(args, model)
+			params = append(params, fmt.Sprintf("$%d", len(args)))
+		}
+		if len(params) > 0 {
+			adjust += " OR u.model IN (" + strings.Join(params, ",") + ")"
+		}
 		where += ` AND COALESCE(u.quota_plan,'') IN ('','prolite') AND u.status_code>=200 AND u.status_code<300
 			AND TRIM(COALESCE(u.internal_reason,''))=''`
 	}
 	rows, err := db.conn.QueryContext(ctx, `
 		SELECT u.model, COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0),
-		       COALESCE(u.cached_tokens, 0), u.total_tokens, u.created_at, COALESCE(m.metadata, ''), `+rateSQL+`
+		       COALESCE(u.cached_tokens, 0), u.total_tokens, u.created_at, COALESCE(m.metadata, ''), COALESCE(u.account_billed,0), `+rateSQL+`
 		FROM usage_logs u LEFT JOIN codex_local_request_metadata m ON m.usage_log_id=u.id
-		WHERE u.inbound_endpoint='codex-local' AND COALESCE(u.account_billed, 0)=0 AND `+where, args...)
+		WHERE u.inbound_endpoint='codex-local' AND (`+adjust+`) AND `+where, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var requests []unpricedLocalQuotaRequest
+	var requests []localQuotaAdjustment
 	for rows.Next() {
 		log := UsageLog{InboundEndpoint: localusage.Endpoint}
 		var at any
 		var metadata string
 		var rate float64
-		if err := rows.Scan(&log.Model, &log.InputTokens, &log.OutputTokens, &log.CachedTokens, &log.TotalTokens, &at, &metadata, &rate); err != nil {
+		if err := rows.Scan(&log.Model, &log.InputTokens, &log.OutputTokens, &log.CachedTokens, &log.TotalTokens, &at, &metadata, &log.AccountBilled, &rate); err != nil {
 			return nil, err
 		}
 		log.CreatedAt, err = parseDBTimeValue(at)
@@ -137,8 +160,10 @@ func (db *DB) unpricedLocalQuotaRequests(ctx context.Context, start, end time.Ti
 		}
 		log.LocalRequestMetadata = parseLocalRequestMetadata(metadata)
 		log.populateLocalAPIReference()
-		if log.LocalAPIReference != nil {
-			requests = append(requests, unpricedLocalQuotaRequest{log.Model, log.LocalAPIReference.Speed, int64(log.TotalTokens), log.CreatedAt, log.LocalAPIReference.USD, rate})
+		// The SQL aggregates already include the recorded amount. Add
+		// only the difference (the full reference for unpriced requests).
+		if ref := log.LocalAPIReference; ref != nil && ref.USD != log.AccountBilled {
+			requests = append(requests, localQuotaAdjustment{log.Model, ref.Speed, int64(log.TotalTokens), log.CreatedAt, ref.USD - log.AccountBilled, rate})
 		}
 	}
 	return requests, rows.Err()
@@ -148,7 +173,7 @@ func (db *DB) addLocalUsageToQuotaPlan(ctx context.Context, start, end time.Time
 	if dim.AccountID != nil || !dim.allowsEndpoint(localusage.Endpoint) {
 		return nil
 	}
-	requests, err := db.unpricedLocalQuotaRequests(ctx, start, end, dim, "0", false)
+	requests, err := db.localQuotaAdjustments(ctx, start, end, dim, "0", false)
 	if err != nil {
 		return err
 	}

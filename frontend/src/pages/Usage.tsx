@@ -433,7 +433,7 @@ function formatServiceTierLabel(t: ReturnType<typeof useTranslation>['t'], tier?
 function UsageCostCell({ log, usdPerPercent }: { log: UsageLog; usdPerPercent?: number }) {
   const { t, i18n } = useTranslation()
   const local = isLocalCodexReport(log)
-  const quotaCost = safeNumber(local ? (log.quota_plan ? (log.account_billed || log.local_api_reference?.usd) : log.local_quota_reference?.usd) : log.account_billed)
+  const quotaCost = safeNumber(local ? (log.quota_plan ? (log.quota_reference_usd || log.account_billed || log.local_api_reference?.usd) : log.local_quota_reference?.usd) : log.account_billed)
   if (quotaCost <= 0 ||
       log.status_code < 200 || log.status_code >= 300 || log.internal_reason?.trim() || log.request_state === 'running') {
     return <UsagePrice log={log} />

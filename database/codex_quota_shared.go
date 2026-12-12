@@ -2,7 +2,10 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -12,12 +15,13 @@ import (
 const sharedQuotaFitVersion = 9
 
 type sharedQuotaFit struct {
-	Version    int
-	Plateau    adaptiveQuotaReading
-	Pending    sharedQuotaBlock
-	Blocks     []sharedQuotaBlock
-	ModelRates []UsageQuotaModelRate
-	SeedAt     int64 `json:",omitempty"`
+	Version       int
+	PriceRevision string
+	Plateau       adaptiveQuotaReading
+	Pending       sharedQuotaBlock
+	Blocks        []sharedQuotaBlock
+	ModelRates    []UsageQuotaModelRate
+	SeedAt        int64 `json:",omitempty"`
 	// Decode the manual seed timestamp when upgrading from the single-jump fit.
 	JumpLoss *struct{ SeedAt int64 } `json:",omitempty"`
 }
@@ -68,7 +72,14 @@ func (db *DB) SetSharedQuotaRate(ctx context.Context, rate float64) error {
 func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stored string, readings []quotaObservation) error {
 	var rates []sharedQuotaRate
 	var previouslyProcessed int64
-	replay := s.SharedFit == nil || s.SharedFit.Version < sharedQuotaFitVersion
+	// Rebuild partial and completed samples when a new model receives a
+	// price card, even if the official quota reading has not moved yet.
+	prices, err := json.Marshal(discoveredQuotaPrices())
+	if err != nil {
+		return err
+	}
+	revision := fmt.Sprintf("%x", sha256.Sum256(prices))
+	replay := s.SharedFit == nil || s.SharedFit.Version < sharedQuotaFitVersion || s.SharedFit.PriceRevision != revision
 	if replay {
 		var seedAt int64
 		if s.SharedFit != nil {
@@ -89,7 +100,7 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 		if err != nil {
 			return err
 		}
-		s.SharedFit = &sharedQuotaFit{Version: sharedQuotaFitVersion, SeedAt: seedAt}
+		s.SharedFit = &sharedQuotaFit{Version: sharedQuotaFitVersion, PriceRevision: revision, SeedAt: seedAt}
 		s.Trial = nil
 		if seedAt == 0 {
 			s.DailyRates = nil

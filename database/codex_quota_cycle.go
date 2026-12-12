@@ -37,6 +37,7 @@ func (db *DB) applyCurrentSharedQuotaRates(ctx context.Context, logs []*UsageLog
 	var state adaptiveQuotaState
 	var cycleStart, cycleEnd time.Time
 	var modelRates []UsageQuotaModelRate
+	var prices map[string]ModelPricingOverride
 	for _, log := range logs {
 		local := log.InboundEndpoint == localusage.Endpoint
 		if log.Channel != UpstreamChannelCodex || log.QuotaPlan != adaptiveQuotaPlan ||
@@ -52,6 +53,7 @@ func (db *DB) applyCurrentSharedQuotaRates(ctx context.Context, logs []*UsageLog
 			}
 			cycleStart, cycleEnd = state.currentCycle(now)
 			modelRates = state.currentModelRates()
+			prices = discoveredQuotaPrices()
 			if cycleStart.IsZero() || len(modelRates) == 0 || state.rate() <= 0 {
 				return nil
 			}
@@ -70,8 +72,9 @@ func (db *DB) applyCurrentSharedQuotaRates(ctx context.Context, logs []*UsageLog
 		if tier == "" {
 			tier = log.ServiceTier
 		}
-		if local && log.AccountBilled == 0 && log.LocalAPIReference != nil {
+		if _, reprice := prices[model]; local && (log.AccountBilled == 0 || reprice) && log.LocalAPIReference != nil {
 			tier = log.LocalAPIReference.Speed
+			log.QuotaReferenceUSD = log.LocalAPIReference.USD
 		}
 		log.QuotaUSDPerPercent = sharedQuotaModelRate(modelRates, quotaModelGroup(model, tier), state.rate())
 	}
@@ -257,7 +260,7 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 	rows.Close()
 
 	if db.adaptiveQuotaLocal && dim.AccountID == nil && dim.allowsEndpoint(localusage.Endpoint) {
-		requests, err := db.unpricedLocalQuotaRequests(ctx, start, through, dim, rateSQL, true)
+		requests, err := db.localQuotaAdjustments(ctx, start, through, dim, rateSQL, true)
 		if err != nil {
 			return err
 		}

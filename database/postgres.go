@@ -4383,6 +4383,7 @@ func (db *DB) RebindAccountProxyURLs(ctx context.Context, oldURL, newURL string)
 // UsageLog 请求日志行
 type UsageLog struct {
 	QuotaUSDPerPercent    float64                     `json:"quota_usd_per_percent,omitempty"`
+	QuotaReferenceUSD     float64                     `json:"quota_reference_usd,omitempty"`
 	GeneratedImage        bool                        `json:"generated_image,omitempty"`
 	HasConversation       bool                        `json:"has_conversation,omitempty"`
 	LocalAPIReference     *LocalAPIReference          `json:"local_api_reference,omitempty"`

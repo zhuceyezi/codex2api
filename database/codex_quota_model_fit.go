@@ -73,16 +73,16 @@ func (db *DB) sharedQuotaSpend(ctx context.Context, s adaptiveQuotaState, start,
 			return nil, err
 		}
 		if usd > 0 && !math.IsInf(usd, 0) {
-			spend = append(spend, sharedQuotaSpend{quotaModelGroup(model, tier), usd})
+			spend = mergeSharedQuotaSpend(spend, []sharedQuotaSpend{{quotaModelGroup(model, tier), usd}})
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	rows.Close()
-	local, err := db.unpricedLocalQuotaRequests(ctx, start, end, UsageLogFilter{}, "0", true)
+	local, err := db.localQuotaAdjustments(ctx, start, end, UsageLogFilter{}, "0", true)
 	for _, req := range local {
-		spend = append(spend, sharedQuotaSpend{quotaModelGroup(req.model, req.speed), req.cost})
+		spend = mergeSharedQuotaSpend(spend, []sharedQuotaSpend{{quotaModelGroup(req.model, req.speed), req.cost}})
 	}
 	return spend, err
 }
@@ -292,13 +292,13 @@ func fitMixedSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64) []Us
 }
 
 // Isolate the dominant model's movement after accounting for its peers.
-// Only bootstrap a missing rate with up to 10% other spend, and only
-// when all peers have independent rates. Keep the 5% limit for replacing
-// established fits or using blended estimates for peers.
+// For a missing rate with independently fitted peers, require the majority
+// of dollars and at least 80% of the points. Keep the stricter 95% dollar
+// threshold for replacing an existing fit or using a blended peer rate.
 func dominantQuotaSpend(block sharedQuotaBlock, rates []UsageQuotaModelRate, blended float64) (sharedQuotaSpend, float64, bool) {
 	total := sharedQuotaTotal(block.Spend)
 	for _, cost := range block.Spend {
-		if cost.USD < .90*total || (cost.USD < .95*total && sharedQuotaModelRate(rates, cost.sharedQuotaGroup, 0) > 0) {
+		if cost.USD <= .50*total || (cost.USD < .95*total && sharedQuotaModelRate(rates, cost.sharedQuotaGroup, 0) > 0) {
 			continue
 		}
 		points := block.Points

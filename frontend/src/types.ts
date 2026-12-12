@@ -3724,6 +3724,7 @@ export interface LocalCodexRequestMetadata {
 
 export interface UsageLog {
   quota_usd_per_percent?: number
+  quota_reference_usd?: number
   has_conversation?: boolean
   local_quota_reference?: { pool_id: string; plan?: string; usd: number }
   local_request_metadata?: LocalCodexRequestMetadata
