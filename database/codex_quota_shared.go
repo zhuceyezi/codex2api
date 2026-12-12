@@ -9,7 +9,7 @@ import (
 	"github.com/codex2api/internal/liveupdates"
 )
 
-const sharedQuotaFitVersion = 7
+const sharedQuotaFitVersion = 8
 
 type sharedQuotaFit struct {
 	Version    int
@@ -146,6 +146,7 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 		}
 		if fit.Pending.At == 0 {
 			fit.Pending.At = plateau.At
+			fit.Pending.Reset = next.Reset
 		}
 		fit.Pending.Spend = mergeSharedQuotaSpend(fit.Pending.Spend, recent)
 		if recentStart > plateau.At {

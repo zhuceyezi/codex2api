@@ -35,6 +35,7 @@ type UsageQuotaModelRate struct {
 	sharedQuotaGroup
 	USDPerPercent float64 `json:"usd_per_percent"`
 	Samples       int     `json:"samples"`
+	Provisional   bool    `json:"provisional,omitempty"`
 }
 
 // Match the API price used by account_billed. Local logs without speed
@@ -49,7 +50,9 @@ func quotaModelGroup(model, tier string) sharedQuotaGroup {
 	case "priority":
 		tier = "fast"
 	}
-	return sharedQuotaGroup{CanonicalBillingModelKey(model), tier}
+	// Keep a discovered model's own identity even when its price card
+	// falls back to a different model.
+	return sharedQuotaGroup{PricingManagementModelKey(model), tier}
 }
 
 func (db *DB) sharedQuotaSpend(ctx context.Context, s adaptiveQuotaState, start, end time.Time) ([]sharedQuotaSpend, error) {
@@ -288,6 +291,54 @@ func fitMixedSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64) []Us
 	return result
 }
 
+// Isolate the dominant model's movement after accounting for its peers.
+// Allow up to 10% other spend only if it has independent rates. Preserve
+// the tighter 5% limit for complete blocks with unpriced peers.
+func dominantQuotaSpend(block sharedQuotaBlock, rates []UsageQuotaModelRate, blended float64) (sharedQuotaSpend, float64, bool) {
+	total := sharedQuotaTotal(block.Spend)
+	for _, cost := range block.Spend {
+		if cost.USD < .90*total {
+			continue
+		}
+		points := block.Points
+		for _, other := range block.Spend {
+			if other.sharedQuotaGroup == cost.sharedQuotaGroup {
+				continue
+			}
+			rate := sharedQuotaModelRate(rates, other.sharedQuotaGroup, 0)
+			if rate <= 0 {
+				if cost.USD < .95*total || blended <= 0 {
+					return sharedQuotaSpend{}, 0, false
+				}
+				rate = blended
+			}
+			points -= other.USD / rate
+		}
+		return cost, points, points >= .8*block.Points
+	}
+	return sharedQuotaSpend{}, 0, false
+}
+
+// Preview a new tier from a continuous partial block. Never train on this
+// preview, replace an established rate, or carry it over a reset.
+func (s adaptiveQuotaState) currentModelRates() []UsageQuotaModelRate {
+	fit := s.SharedFit
+	if fit == nil {
+		return nil
+	}
+	pending := fit.Pending
+	if pending.Reset != s.Last.Reset || pending.Points < minAdaptiveQuotaMovement {
+		return fit.ModelRates
+	}
+	cost, points, ok := dominantQuotaSpend(pending, fit.ModelRates, 0)
+	if !ok || sharedQuotaModelRate(fit.ModelRates, cost.sharedQuotaGroup, 0) > 0 {
+		return fit.ModelRates
+	}
+	return append(fit.ModelRates, UsageQuotaModelRate{
+		sharedQuotaGroup: cost.sharedQuotaGroup, USDPerPercent: cost.USD / points, Samples: 1, Provisional: true,
+	})
+}
+
 func fitSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64, reset int64) []UsageQuotaModelRate {
 	rates := fitMixedSharedQuotaModels(blocks, fallback)
 	type modelEvidence struct {
@@ -297,34 +348,18 @@ func fitSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64, reset int
 	}
 	evidence := make(map[sharedQuotaGroup]modelEvidence)
 	for _, block := range blocks {
-		total := sharedQuotaTotal(block.Spend)
-		for _, cost := range block.Spend {
-			if cost.USD < .95*total {
-				continue
-			}
-			points := block.Points
-			for _, other := range block.Spend {
-				if other.sharedQuotaGroup != cost.sharedQuotaGroup {
-					points -= other.USD / sharedQuotaModelRate(rates, other.sharedQuotaGroup, 1/fallback)
-				}
-			}
-			// A nearly single-model block can calibrate a new model without
-			// borrowing a coefficient from older models. Keep mixed blocks
-			// whose small spend share still accounts for substantial points
-			// in the joint fit only.
-			if points < .8*block.Points {
-				break
-			}
-			sample := evidence[cost.sharedQuotaGroup]
-			if sample.reset != block.Reset {
-				sample = modelEvidence{reset: block.Reset}
-			}
-			sample.usd += cost.USD
-			sample.points += points
-			sample.samples++
-			evidence[cost.sharedQuotaGroup] = sample
-			break
+		cost, points, ok := dominantQuotaSpend(block, rates, 1/fallback)
+		if !ok {
+			continue
 		}
+		sample := evidence[cost.sharedQuotaGroup]
+		if sample.reset != block.Reset {
+			sample = modelEvidence{reset: block.Reset}
+		}
+		sample.usd += cost.USD
+		sample.points += points
+		sample.samples++
+		evidence[cost.sharedQuotaGroup] = sample
 	}
 	for i, rate := range rates {
 		if sample, ok := evidence[rate.sharedQuotaGroup]; ok {

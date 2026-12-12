@@ -3566,6 +3566,7 @@ export interface UsageQuotaPlan {
 }
 
 export interface UsageQuotaModelRate {
+  provisional?: boolean
   model: string
   speed: string
   usd_per_percent: number

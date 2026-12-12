@@ -756,6 +756,8 @@ function QuotaModelRates({ rates = [] }: { rates?: UsageQuotaModelRate[] }) {
                   <th scope="row">{rate.model}</th>
                   <td>{speedNames[rate.speed] ?? rate.speed}</td>
                   <td title={t('usage.modelQuotaSamples', { count: rate.samples })}>
+                    {rate.provisional ? <span className="text-muted-foreground">{t('usage.modelQuotaPreliminary')} </span>
+                      : rate.samples === 0 && <span className="text-muted-foreground">{t('usage.modelQuotaBlended')} </span>}
                     {formatCostCardValue(rate.usd_per_percent)}
                   </td>
                 </tr>

@@ -435,7 +435,7 @@ func (db *DB) adaptiveQuotaStatus(ctx context.Context, s adaptiveQuotaState, now
 		ObservedAt: observedAt, ResetsAt: time.Unix(s.Last.Reset, 0).UTC(),
 	}
 	if db.adaptiveQuotaLocal && s.SharedFit != nil {
-		status.ModelRates = s.SharedFit.ModelRates
+		status.ModelRates = s.currentModelRates()
 	}
 	if s.Trial != nil {
 		status.Phase = "provisional"

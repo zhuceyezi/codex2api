@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ func (db *DB) applyCurrentSharedQuotaRates(ctx context.Context, logs []*UsageLog
 	}
 	var state adaptiveQuotaState
 	var cycleStart, cycleEnd time.Time
+	var modelRates []UsageQuotaModelRate
 	for _, log := range logs {
 		local := log.InboundEndpoint == localusage.Endpoint
 		if log.Channel != UpstreamChannelCodex || log.QuotaPlan != adaptiveQuotaPlan ||
@@ -49,7 +51,8 @@ func (db *DB) applyCurrentSharedQuotaRates(ctx context.Context, logs []*UsageLog
 				return err
 			}
 			cycleStart, cycleEnd = state.currentCycle(now)
-			if cycleStart.IsZero() || state.SharedFit == nil || len(state.SharedFit.ModelRates) == 0 || state.rate() <= 0 {
+			modelRates = state.currentModelRates()
+			if cycleStart.IsZero() || len(modelRates) == 0 || state.rate() <= 0 {
 				return nil
 			}
 		}
@@ -70,7 +73,7 @@ func (db *DB) applyCurrentSharedQuotaRates(ctx context.Context, logs []*UsageLog
 		if local && log.AccountBilled == 0 && log.LocalAPIReference != nil {
 			tier = log.LocalAPIReference.Speed
 		}
-		log.QuotaUSDPerPercent = sharedQuotaModelRate(state.SharedFit.ModelRates, quotaModelGroup(model, tier), state.rate())
+		log.QuotaUSDPerPercent = sharedQuotaModelRate(modelRates, quotaModelGroup(model, tier), state.rate())
 	}
 	return nil
 }
@@ -178,10 +181,15 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 	historyValue := "cost/COALESCE(NULLIF(rate,0),NULLIF(fallback_rate,0))"
 	rateSQL := db.adaptiveQuotaRateSQL()
 	hasModelRates := group.Adaptive != nil && len(group.Adaptive.ModelRates) > 0
+	// Keep newly used tiers visible even before their first independent fit.
+	cycleSpend := make(map[sharedQuotaGroup]float64)
+	if group.Adaptive != nil && group.Adaptive.RateEditable {
+		tierSQL = sharedQuotaTierSQL
+	}
 	if hasModelRates {
 		// Use the fitted rate for the whole current cycle. The official
 		// counter below still reconciles the estimated model shares.
-		tierSQL, historyValue, rateSQL = sharedQuotaTierSQL, "cost", "CAST(0 AS DOUBLE PRECISION)"
+		historyValue, rateSQL = "cost", "CAST(0 AS DOUBLE PRECISION)"
 	}
 	if group.Adaptive != nil {
 		args = append(args, db.timeArg(group.Adaptive.projectionAt), s.Last.Generation)
@@ -217,7 +225,9 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 		}
 		tail := 0.0
 		if group.Adaptive != nil && group.Adaptive.USDPerPercent > 0 {
-			rate := sharedQuotaModelRate(group.Adaptive.ModelRates, quotaModelGroup(item.Model, tier), group.Adaptive.USDPerPercent)
+			key := quotaModelGroup(item.Model, tier)
+			cycleSpend[key] += item.AccountBilled
+			rate := sharedQuotaModelRate(group.Adaptive.ModelRates, key, group.Adaptive.USDPerPercent)
 			tail = tailCost / rate
 			if hasModelRates {
 				item.QuotaPercent /= rate
@@ -258,7 +268,9 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 			}
 			rate := req.rate
 			if group.Adaptive != nil && group.Adaptive.USDPerPercent > 0 {
-				currentRate := sharedQuotaModelRate(group.Adaptive.ModelRates, quotaModelGroup(req.model, req.speed), group.Adaptive.USDPerPercent)
+				key := quotaModelGroup(req.model, req.speed)
+				cycleSpend[key] += req.cost
+				currentRate := sharedQuotaModelRate(group.Adaptive.ModelRates, key, group.Adaptive.USDPerPercent)
 				if !req.at.Before(group.Adaptive.projectionAt) {
 					value := req.cost / currentRate
 					tails[i] += value
@@ -278,6 +290,20 @@ func (db *DB) adaptiveQuotaCycleModels(ctx context.Context, now time.Time, dim U
 				pastTotal += value
 			}
 		}
+	}
+	if status := group.Adaptive; status != nil && status.RateEditable {
+		// Display-only rows with zero samples use the blended rate. Do not
+		// persist them or feed them back into the next fit.
+		for key, usd := range cycleSpend {
+			if usd > 0 && sharedQuotaModelRate(status.ModelRates, key, 0) == 0 {
+				status.ModelRates = append(status.ModelRates, UsageQuotaModelRate{
+					sharedQuotaGroup: key, USDPerPercent: status.USDPerPercent,
+				})
+			}
+		}
+		sort.SliceStable(status.ModelRates, func(i, j int) bool {
+			return cycleSpend[status.ModelRates[i].sharedQuotaGroup] > cycleSpend[status.ModelRates[j].sharedQuotaGroup]
+		})
 	}
 	// With linked local traffic, a gateway-account filter selects only part of the pool.
 	if !db.adaptiveQuotaLocal {
