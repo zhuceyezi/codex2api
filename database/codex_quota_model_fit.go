@@ -292,12 +292,13 @@ func fitMixedSharedQuotaModels(blocks []sharedQuotaBlock, fallback float64) []Us
 }
 
 // Isolate the dominant model's movement after accounting for its peers.
-// Allow up to 10% other spend only if it has independent rates. Preserve
-// the tighter 5% limit for complete blocks with unpriced peers.
+// Only bootstrap a missing rate with up to 10% other spend, and only
+// when all peers have independent rates. Keep the 5% limit for replacing
+// established fits or using blended estimates for peers.
 func dominantQuotaSpend(block sharedQuotaBlock, rates []UsageQuotaModelRate, blended float64) (sharedQuotaSpend, float64, bool) {
 	total := sharedQuotaTotal(block.Spend)
 	for _, cost := range block.Spend {
-		if cost.USD < .90*total {
+		if cost.USD < .90*total || (cost.USD < .95*total && sharedQuotaModelRate(rates, cost.sharedQuotaGroup, 0) > 0) {
 			continue
 		}
 		points := block.Points

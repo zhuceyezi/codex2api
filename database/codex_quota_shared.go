@@ -9,7 +9,7 @@ import (
 	"github.com/codex2api/internal/liveupdates"
 )
 
-const sharedQuotaFitVersion = 8
+const sharedQuotaFitVersion = 9
 
 type sharedQuotaFit struct {
 	Version    int
