@@ -66,6 +66,9 @@ const (
 )
 
 type RuntimeSettings struct {
+	database.PersistentSettings
+	UpstreamHeaderOverrides UpstreamHeaderOverrides
+
 	ClientCompatMode      string
 	CodexMinCLIVersion    string
 	CodexUserAgentConfig  string
@@ -73,12 +76,13 @@ type RuntimeSettings struct {
 	// CodexTelemetryTimingDebug 打开模拟遥测的临时计时探针（仅打日志，默认关闭）。
 	CodexTelemetryTimingDebug bool
 	// CodexImagesMainModel 为空时沿用环境变量或内置生图文本驱动模型。
-	CodexImagesMainModel  string
-	StreamFlushPolicy     string
-	StreamFlushIntervalMS int
-	FirstTokenMode        string
-	FirstTokenTimeoutSec  int
-	BillingTierPolicy     string
+	CodexImagesMainModel     string
+	CodexImagesNativeEnabled bool
+	StreamFlushPolicy        string
+	StreamFlushIntervalMS    int
+	FirstTokenMode           string
+	FirstTokenTimeoutSec     int
+	BillingTierPolicy        string
 	// ModelsListReadMaxBytes 是上游 /v1/models 与 Codex 模型清单成功响应的读取上限。
 	ModelsListReadMaxBytes int64
 	CodexForceWebsocket    bool // 强制 Codex 上游走 WebSocket（默认 false）
@@ -115,6 +119,9 @@ type RuntimeSettings struct {
 	// OverflowAutoCompact 上下文超窗时自动摘要旧轮次并重试一次（实验性，默认 false，issue #415）。
 	// 全局开关与 per-key limits.auto_compact_overflow 为「或」关系。
 	OverflowAutoCompact bool
+	// DisableChatCompletions 全局禁用 /v1/chat/completions（含 /chat/completions），默认 false（issue #807）。
+	// API Key 可通过 limits.chat_completions_policy（allow/block）单键覆盖。
+	DisableChatCompletions bool
 	// CompactViaResponses 把 /v1/responses/compact 对官方 Codex OAuth 账号的透传
 	// 改写为 /responses + compaction_trigger 的 body-signal 形态并聚合为一次性 JSON
 	// （上游已下线专用 compact 端点，默认 false）。中转账号不受影响。
@@ -146,6 +153,7 @@ type RuntimeSettings struct {
 	// AutoResetCreditsEnabled 控制 Plus/Pro 主动重置次数的临期自动消费（默认 false）。
 	AutoResetCreditsEnabled             bool
 	AutoResetCreditsOnExhaustionEnabled bool
+	AutoResetCredits5hExhaustionEnabled bool
 	// AutoResetCreditsBeforeExpiryMin 是进入自动消费窗口的提前分钟数（默认 60）。
 	AutoResetCreditsBeforeExpiryMin int
 	// AutoActivate5hWindowEnabled 控制 5h 窗口重置后是否发送一次最小真实 /responses 启动下一轮窗口（默认 false，issue #581）。
@@ -178,6 +186,7 @@ func init() {
 
 func DefaultRuntimeSettings() RuntimeSettings {
 	return RuntimeSettings{
+		PersistentSettings:               database.DefaultPersistentSettings(),
 		ClientCompatMode:                 defaultClientCompatMode,
 		CodexMinCLIVersion:               defaultCodexMinCLIVersion,
 		CodexUserAgentConfig:             DefaultCodexUserAgentConfigJSON(),
@@ -346,12 +355,19 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 
 	next := DefaultRuntimeSettings()
 	if settings != nil {
+		next.PersistentSettings = database.ParsePersistentSettings(settings.PersistentSettingsJSON)
+		if overrides, err := NewUpstreamHeaderOverrides(settings.UpstreamHeaderOverrides); err != nil {
+			log.Print("upstream_header_overrides 配置无效，已忽略")
+		} else {
+			next.UpstreamHeaderOverrides = overrides
+		}
 		next.ClientCompatMode = settings.ClientCompatMode
 		next.CodexMinCLIVersion = settings.CodexMinCLIVersion
 		next.CodexUserAgentConfig = settings.CodexUserAgentConfig
 		next.CodexTelemetryEnabled = settings.CodexTelemetryEnabled
 		next.CodexTelemetryTimingDebug = settings.CodexTelemetryTimingDebug
 		next.CodexImagesMainModel = settings.CodexImagesMainModel
+		next.CodexImagesNativeEnabled = settings.CodexImagesNativeEnabled
 		next.StreamFlushPolicy = settings.StreamFlushPolicy
 		next.StreamFlushIntervalMS = settings.StreamFlushIntervalMS
 		next.FirstTokenMode = settings.FirstTokenMode
@@ -381,6 +397,7 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 		next.CodexOverloadPauseMinutes = settings.CodexOverloadPauseMinutes
 		next.CodexOverloadWindowMinutes = settings.CodexOverloadWindowMinutes
 		next.OverflowAutoCompact = settings.OverflowAutoCompactEnabled
+		next.DisableChatCompletions = settings.DisableChatCompletions
 		next.CompactViaResponses = settings.CompactViaResponsesEnabled
 		next.CodexPreflightSSEPassthrough = settings.CodexPreflightSSEPassthroughEnabled
 		next.FirstTokenExcludesWsAcquire = settings.FirstTokenExcludesWsAcquire
@@ -394,6 +411,7 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 		next.CodexCLIVersionSyncIntervalHours = settings.CodexCLIVersionSyncIntervalHours
 		next.AutoResetCreditsEnabled = settings.AutoResetCreditsEnabled
 		next.AutoResetCreditsOnExhaustionEnabled = settings.AutoResetCreditsOnExhaustionEnabled
+		next.AutoResetCredits5hExhaustionEnabled = settings.AutoResetCredits5hExhaustionEnabled
 		next.AutoResetCreditsBeforeExpiryMin = settings.AutoResetCreditsBeforeExpiryMin
 		next.AutoActivate5hWindowEnabled = settings.AutoActivate5hWindowEnabled
 		next.UTLSShutdownTimeoutMin = settings.UTLSShutdownTimeoutMinutes

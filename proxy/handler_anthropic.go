@@ -175,7 +175,7 @@ func sendAnthropicError(c *gin.Context, statusCode int, errType, message string)
 		"type": "error",
 		"error": gin.H{
 			"type":    errType,
-			"message": message,
+			"message": clientMessage(c, message),
 		},
 	})
 }
@@ -241,9 +241,21 @@ func mapHTTPStatusToAnthropicError(statusCode int) string {
 // 本路径的 codexBody 已是 Responses 形态且不再经过 PrepareResponsesBody 净化，
 // 顶层字段原样发到上游会触发 400 Unsupported parameter（issue #412），在此剥离。
 func (h *Handler) applyMessagesModelMapping(codexBody []byte, supportedModels []string) []byte {
-	codexBody, _, _, _ = h.applyConfiguredModelMappingToBody(codexBody, supportedModels)
-	codexBody, _ = sjson.DeleteBytes(codexBody, "reasoning_effort")
-	return codexBody
+	body, _ := h.mapMessagesModelAndEffort(codexBody, nil, supportedModels)
+	return body
+}
+
+func (h *Handler) mapMessagesModelAndEffort(codexBody, source []byte, supportedModels []string) ([]byte, bool) {
+	body, _, model, mapped := h.applyConfiguredModelMappingToBody(codexBody, supportedModels)
+	// Translation only produces nested reasoning. A top-level effort here
+	// was injected by an explicit alias and must win over output_config.
+	fixed := gjson.GetBytes(body, "reasoning_effort").Exists()
+	if fixed {
+		body, _ = sjson.DeleteBytes(body, "reasoning_effort")
+	} else if mapped && len(source) != 0 {
+		body = mappedOpenAIEffort(body, source, model, GrokProtocolMessages)
+	}
+	return body, fixed
 }
 
 // hasNativeClaudeAccountForModel 判断池中是否有能服务该模型的 Claude Code OAuth
@@ -414,8 +426,16 @@ func (h *Handler) hasDirectMessagesModelAccountMatching(c *gin.Context, model st
 			if !account.IsGrokAPI() {
 				continue
 			}
+		case database.UpstreamChannelKiro:
+			if !account.IsKiro() {
+				continue
+			}
+		case database.UpstreamChannelOpenCode:
+			if !account.IsOpenCode() {
+				continue
+			}
 		case database.UpstreamChannelCodex:
-			if account.IsGrokAPI() || account.IsAntigravityAPI() {
+			if account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsKiro() || account.IsOpenCode() {
 				continue
 			}
 		}
@@ -510,13 +530,15 @@ func (h *Handler) resolveMessagesRoutingBodyForRequest(c *gin.Context, rawBody [
 		stub, _ = sjson.DeleteBytes(stub, "reasoning_effort")
 		return stub
 	}
-	return h.applyMessagesModelMapping(stub, supportedModels)
+	body, _ := h.mapMessagesModelAndEffort(stub, rawBody, supportedModels)
+	return body
 }
 
 type anthropicCodexTranslation struct {
-	body []byte
-	err  error
-	done bool
+	body        []byte
+	err         error
+	done        bool
+	fixedEffort bool
 }
 
 func (h *Handler) translateAnthropicMessagesToCodexOnce(c *gin.Context, state *anthropicCodexTranslation, rawBody []byte, supportedModels []string) ([]byte, error) {
@@ -531,7 +553,11 @@ func (h *Handler) translateAnthropicMessagesToCodexOnce(c *gin.Context, state *a
 	// 归一的 effort）才与选号时一致。
 	body, _, err := translateAnthropicToCodexForRoute(rawBody, mappingJSON, supportedModels, h.messagesDirectModelCheck(c))
 	if err == nil {
-		body = h.applyMessagesModelMapping(body, supportedModels)
+		var fixed bool
+		body, fixed = h.mapMessagesModelAndEffort(body, rawBody, supportedModels)
+		if state != nil {
+			state.fixedEffort = fixed
+		}
 	} else {
 		body = nil
 	}
@@ -625,11 +651,23 @@ func (h *Handler) Messages(c *gin.Context) {
 	// 2. 选号前只解析模型/effort/tier，不把整段 Messages 转成有损 Codex 体。
 	// Grok 账号选中后再走一次 TranslateAnthropicToResponsesForGrok；
 	// Codex / OpenAI 中转仍按需翻译成 Codex-safe Responses。
-	supportedModels := h.supportedModelIDs(c.Request.Context())
+	// Use the same registry snapshot for validation, tier conflicts and dispatch.
+	catalog, _ := ListModelCatalog(c.Request.Context(), h.db)
+	registryIDs := catalog.supportedIDs()
+	supportedModels := h.supportedModelIDsWithAccounts(registryIDs)
 	routingBody := h.resolveMessagesRoutingBodyForRequest(c, canonicalBody, model, supportedModels)
 	rememberDaybreakRequest(c, canonicalBody)
 	originalModel := model
 	effectiveModel := effectiveRequestModel(routingBody, model)
+	effort := gjson.GetBytes(canonicalBody, "output_config.effort").String()
+	dynamic, dynamicErr := h.resolveAntigravityDynamicTier(c, model, effort, &catalog)
+	if dynamicErr == nil && dynamic.base == "" && effectiveModel != model {
+		dynamic, dynamicErr = h.resolveAntigravityDynamicTier(c, effectiveModel, effort, &catalog)
+	}
+	if dynamicErr != nil {
+		sendAnthropicError(c, http.StatusBadRequest, "invalid_request_error", dynamicErr.Message)
+		return
+	}
 	logicalRequestModel := effectiveModel
 	foldAntigravityLogical := false
 	if _, logical := antigravityLogicalCompatibilityModel(effectiveModel); logical {
@@ -637,7 +675,11 @@ func (h *Handler) Messages(c *gin.Context) {
 			return account.IsAntigravityAPI()
 		})
 	}
-	if foldAntigravityLogical {
+	if dynamic.base != "" {
+		effectiveModel = dynamic.id()
+		routingBody, _ = sjson.SetBytes(routingBody, "model", effectiveModel)
+		routingBody, _ = sjson.SetBytes(routingBody, "reasoning.effort", dynamic.level)
+	} else if foldAntigravityLogical {
 		// Resolve the actual tier before key limits and account selection. The
 		// generic Messages default must not override a model's own default.
 		if effectiveModel == model {
@@ -678,8 +720,8 @@ func (h *Handler) Messages(c *gin.Context) {
 	// 使仅接入中转的用户也能使用 Claude Code（issue #181）。
 	// A pinned request keeps only capability checks; cooldowns and pool
 	// routing belong to the external scheduler.
-	rateLimitGate := modelRateLimitGateFor(pin)
-	accountFilter := accountFilterForResponsesModelWithGate(effectiveModel, effectiveModel, modelIDInList(effectiveModel, SupportedModelIDs(c.Request.Context(), h.db)), rateLimitGate)
+	rateLimitGate := h.requestModelRateLimitGate(c, effectiveModel, pin)
+	accountFilter := accountFilterForResponsesModelWithGate(effectiveModel, effectiveModel, modelIDInList(effectiveModel, registryIDs), rateLimitGate)
 	if foldAntigravityLogical {
 		fixedTierFilter := accountFilter
 		logicalRelayFilter := accountFilterForResponsesModelWithGate(logicalRequestModel, logicalRequestModel, false, rateLimitGate)
@@ -693,9 +735,6 @@ func (h *Handler) Messages(c *gin.Context) {
 			}
 			return fixedTierFilter(account)
 		}
-	}
-	if pin == nil {
-		accountFilter = h.withRequestModelCooldownFilter(c, c.Request.Context(), effectiveModel, accountFilter)
 	}
 	accountFilter = h.applyUpstreamChannelFilterWithGate(c, effectiveModel, accountFilter, rateLimitGate)
 	if pin != nil {
@@ -739,6 +778,7 @@ func (h *Handler) Messages(c *gin.Context) {
 	retryExclusions := newRetryAccountExclusions()
 	var wsHTTPFallback websocketHTTPFallbackState
 	antigravityRefreshRetried := map[int64]bool{}
+	antigravityBareRefusals := newAntigravityBareRefusalTracker()
 	claudeRefreshRetried := map[int64]bool{}
 
 	var lastUpstreamCancel context.CancelFunc
@@ -790,6 +830,17 @@ func (h *Handler) Messages(c *gin.Context) {
 				return
 			}
 			if lastFailureModelUnsupported(lastStatusCode, lastBody) {
+				msg := usageLogErrorMessage(lastStatusCode, lastBody)
+				if isStream && writeCommittedAnthropicRetryError(c, ErrorTypeInvalidRequest, msg) {
+					return
+				}
+				sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, msg)
+				return
+			}
+			// A credit-balance rejection excludes its account only for this
+			// request. When no other account can serve the request, return the
+			// same upstream billing reason as before rather than a generic 503.
+			if isClaudeCreditBalanceRejection(lastStatusCode, lastBody) {
 				msg := usageLogErrorMessage(lastStatusCode, lastBody)
 				if isStream && writeCommittedAnthropicRetryError(c, ErrorTypeInvalidRequest, msg) {
 					return
@@ -864,7 +915,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			upstreamEndpoint = relayUpstreamEndpointForProtocol(account, GrokProtocolMessages, attemptEffectiveModel)
 		}
 		if account.IsAntigravityAPI() {
-			upstreamEndpoint = antigravityUpstreamEndpoint(true)
+			upstreamEndpoint = antigravityGenerationEndpoint(account, true)
 		}
 
 		apiKey := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
@@ -894,6 +945,7 @@ func (h *Handler) Messages(c *gin.Context) {
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		// 身份按 attempt 附加实际选中账号维度：account_* 门随重试换号重新匹配（issue #410）。
 		attemptIdentity := ruleIdentity.WithSelectedAccount(account, h.store)
+		var relayTier string
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
 		if account.IsClaudeOAuth() {
 			if claudeSessionID == "" {
@@ -909,6 +961,7 @@ func (h *Handler) Messages(c *gin.Context) {
 		var ttftGuard *firstTokenTimeoutGuard
 		if !bufferAntigravity {
 			ttftGuard = newFirstTokenTimeoutGuard(attemptFirstTokenTimeout, upstreamCancel)
+			upstreamCtx = withFirstTokenTimeoutGuard(upstreamCtx, ttftGuard)
 		}
 		var resp *http.Response
 		var reqErr error
@@ -987,7 +1040,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			})
 		} else if isRelayAccount {
 			upstreamBody := routingBody
-			if !account.IsGrokAPI() {
+			if !account.IsGrokAPI() && !account.IsOpenCode() {
 				var translateErr error
 				upstreamBody, translateErr = h.translateAnthropicMessagesToCodexOnce(c, &codexTranslation, canonicalBody, supportedModels)
 				if translateErr != nil {
@@ -1001,7 +1054,7 @@ func (h *Handler) Messages(c *gin.Context) {
 				}
 			}
 			if account.IsAntigravityAPI() {
-				if foldAntigravityLogical {
+				if foldAntigravityLogical || dynamic.base != "" {
 					upstreamBody, _ = sjson.SetBytes(upstreamBody, "model", attemptEffectiveModel)
 					upstreamBody, _ = sjson.SetBytes(upstreamBody, "reasoning.effort", extractReasoningEffort(routingBody))
 				}
@@ -1010,17 +1063,32 @@ func (h *Handler) Messages(c *gin.Context) {
 				// SSE——翻译恒置 stream:true，非流式客户端也是在网关侧聚合的，
 				// 所以上游默认取流，不跟随下游 stream 标志。例外是非流式客户端要思考
 				// 内容:上游流式几乎不下发 thought 摘要,改取非流式再回放成 SSE（issue #752）。
-				// Antigravity 只认原生公共模型 ID，不做别名映射。
+				toolCtx := withAntigravityToolSession(upstreamCtx, apiKeyID, sessionIdentity)
 				resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
 					if bufferAntigravity {
-						return ExecuteAntigravityResponsesRequestBuffered(upstreamCtx, account, attemptEffectiveModel, upstreamBody, proxyURL)
+						return ExecuteAntigravityResponsesRequestBuffered(toolCtx, account, attemptEffectiveModel, upstreamBody, proxyURL)
 					}
-					return ExecuteAntigravityResponsesRequest(upstreamCtx, account, attemptEffectiveModel, upstreamBody, true, proxyURL)
+					if account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey {
+						var err error
+						upstreamBody, err = googleInteractionsControls(upstreamBody, canonicalBody, GrokProtocolMessages)
+						if err != nil {
+							return nil, err
+						}
+					}
+					return ExecuteAntigravityResponsesRequest(toolCtx, account, attemptEffectiveModel, upstreamBody, true, proxyURL)
 				})
 			} else {
 				if mappedBody, mappedModel, ok := h.applyAccountModelMappingToBody(upstreamBody, account); ok {
 					upstreamBody = mappedBody
+					if account.IsOpenAIResponsesAPI() && !codexTranslation.fixedEffort {
+						upstreamBody = mappedOpenAIEffort(upstreamBody, canonicalBody, mappedModel, GrokProtocolMessages)
+					}
 					attemptEffectiveModel = mappedModel
+				}
+				upstreamBody = withRelayPromptCacheKey(upstreamBody, account, sessionIdentity.explicitUpstreamID, upstreamSessionID)
+				if account.IsOpenAIResponsesAPI() {
+					serviceTier = extractServiceTier(upstreamBody)
+					relayTier = relayBillingTier(account, upstreamBody)
 				}
 				resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
 					return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolMessages, rawBody, upstreamBody, proxyURL, downstreamHeaders)
@@ -1057,7 +1125,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			timedOut := ttftGuard.TimedOut()
 			ttftGuard.Stop()
 			if timedOut {
-				reqErr = firstTokenTimeoutError(attemptFirstTokenTimeout)
+				reqErr = firstTokenTimeoutError(ttftGuard.duration())
 			}
 			kind := classifyTransportFailure(reqErr)
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
@@ -1243,7 +1311,18 @@ func (h *Handler) Messages(c *gin.Context) {
 				lastBody = errBody
 				continue
 			}
-			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) && !(account.IsClaudeOAuth() && isMissingScopeUnauthorized(errBody)) {
+			// Anthropic's credit-balance rejection is account-scoped billing state
+			// (an empty balance, or credits that do not cover this kind of usage),
+			// not a malformed request. Fail over without a health penalty, and add
+			// no cooldown for the rejection itself: the same account can keep
+			// serving requests its credits do cover, so only this request excludes
+			// it. Authoritative unified quota headers on the same response
+			// (anthropic-ratelimit-unified-status: rejected) still go through
+			// syncAnthropicUsageStateForAccount below: they report account-wide
+			// window exhaustion, which is independent of this billing decision.
+			creditBalanceRejected := account.IsClaudeOAuth() && isClaudeCreditBalanceRejection(resp.StatusCode, errBody)
+			antigravityRequestRefused := antigravityBareRefusals.Observe(account, resp.StatusCode, errBody, resp)
+			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !creditBalanceRejected && !antigravityRequestRefused && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) && !(account.IsClaudeOAuth() && isMissingScopeUnauthorized(errBody)) {
 				// missing_scope is a benign 401: applyCooldown keeps the Claude
 				// account in the pool, so the health penalty must not ban it.
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
@@ -1265,8 +1344,17 @@ func (h *Handler) Messages(c *gin.Context) {
 				Transport: upstreamPromptPolicyTransport(isStream, useWebsocket), StatusCode: resp.StatusCode,
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
-			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
-			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+			var decision codex429Decision
+			if !antigravityRequestRefused {
+				decision = h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+			}
+			logAntigravityRateLimitDiagnostics("/v1/messages", attempt+1, account, model, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
+			shouldRetry := !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+			if !shouldRetry && creditBalanceRejected && retryBudgetAvailable(generalRetries, maxRetries) {
+				generalRetries++
+				shouldRetry = true
+				log.Printf("Claude 账号 %d 上游余额不足或额度不适用于该请求，仅本次请求换号重试 (attempt %s, /v1/messages)", account.ID(), retryAttemptProgress(attempt, maxRetries))
+			}
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:              account.ID(),
@@ -1300,6 +1388,9 @@ func (h *Handler) Messages(c *gin.Context) {
 					return
 				}
 				continue
+			}
+			if antigravityRequestRefused {
+				errBody = antigravityRefusedRequestFinalBody("/v1/messages", account, antigravityBareRefusals)
 			}
 			if isExplicitUpstreamCyberPolicy(errBody) {
 				if isStream && writeCommittedAnthropicRetryError(c, "invalid_request_error", upstreamCyberPolicyResponseMessage(c)) {
@@ -1376,7 +1467,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			// 显式传入 attempt 作用域，隔离各 attempt 的通道身份。
 			attemptScope := fmt.Sprintf("a%d", attempt)
 			usage, outcome, wroteAnyBody, firstTokenMs := forwardGrokNativeResponseObservedWithScope(readCtx, c, resp, GrokProtocolMessages, isStream, start, ttftGuard.Stop, streamAttempt.writerOr(c.Writer), streamAttempt.flusherOr(downstreamFlusher), nil, requestGuard, attemptScope)
-			if account.IsClaudeOAuth() || account.IsKiro() {
+			if account.IsClaudeOAuth() || account.IsKiro() || account.IsOpenCode() {
 				// Anthropic 的 input_tokens 不含缓存命中/写入，转换成计费层的总输入口径。
 				applyAnthropicUsageSemantics(usage)
 			}
@@ -1584,6 +1675,9 @@ func (h *Handler) Messages(c *gin.Context) {
 				// TTFT 跟踪
 				ttftGuard.MarkProgress(eventType)
 				isFirstToken := isUpstreamResponseStartResult(parsed)
+				if isLooseFirstTokenResult(parsed) {
+					noteUpstreamFirstToken(c)
+				}
 				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
@@ -1663,7 +1757,7 @@ func (h *Handler) Messages(c *gin.Context) {
 							policyDetails = gin.H{"codex2api_policy": newAPIPolicyDecisionDetails(metadata)}
 						}
 					}
-					if err := writeAnthropicStreamErrorEvent(streamWriter, mapHTTPStatusToAnthropicError(failedOutcome.logStatusCode), failedOutcome.failureMessage, policyDetails); err != nil {
+					if err := writeAnthropicStreamErrorEvent(streamWriter, mapHTTPStatusToAnthropicError(failedOutcome.logStatusCode), clientMessage(c, failedOutcome.failureMessage), policyDetails); err != nil {
 						writeErr = err
 					}
 					return false
@@ -1675,7 +1769,7 @@ func (h *Handler) Messages(c *gin.Context) {
 					terminalFailurePayload = malformedToolArgumentsFailurePayload(translator.toolInputError)
 					gotTerminal = true
 					if visibleBody {
-						writeErr = writeAnthropicStreamErrorEvent(streamWriter, "api_error", translator.toolInputError.Error(), nil)
+						writeErr = writeAnthropicStreamErrorEvent(streamWriter, "api_error", clientMessage(c, translator.toolInputError.Error()), nil)
 					}
 					return false
 				}
@@ -1764,7 +1858,11 @@ func (h *Handler) Messages(c *gin.Context) {
 				}
 
 				ttftGuard.MarkProgress(eventType)
-				if !ttftRecorded && isUpstreamResponseStartResult(parsed) {
+				isFirstToken := isUpstreamResponseStartResult(parsed)
+				if isLooseFirstTokenResult(parsed) {
+					noteUpstreamFirstToken(c)
+				}
+				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
 				}
@@ -1804,7 +1902,7 @@ func (h *Handler) Messages(c *gin.Context) {
 		outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
 		terminalFailurePayload, _ = resolvePreContentRetryErrorCandidate(terminalFailurePayload, preContentErrorCandidate, contentStarted, wroteAnyBody, gotTerminal, readErr, c.Request.Context().Err(), writeErr)
 		if ttftGuard.TimedOut() && !gotTerminal {
-			outcome = firstTokenTimeoutOutcome(attemptFirstTokenTimeout)
+			outcome = firstTokenTimeoutOutcome(ttftGuard.duration())
 		}
 		ttftGuard.Stop()
 		if len(terminalFailurePayload) > 0 && !outcome.terminalLocal {
@@ -1944,7 +2042,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			}
 		}
 
-		usageTiers := resolveUsageServiceTiers(actualServiceTier, serviceTier)
+		usageTiers := resolveRelayUsageTiers(actualServiceTier, serviceTier, relayTier)
 		c.Set("x-service-tier", usageTiers.ServiceTier)
 
 		logInput := &database.UsageLogInput{

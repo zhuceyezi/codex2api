@@ -23,7 +23,6 @@ import {
   Info,
   InfinityIcon,
   KeyRound,
-  Languages,
   LayoutDashboard,
   Loader2,
   LogIn,
@@ -38,7 +37,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { api } from '../api'
-import { DEFAULT_SITE_LOGO, useBranding } from '../branding'
+import { useBranding } from '../branding'
 import Pagination from '../components/Pagination'
 import { PublicUsageRequestType, PublicUsageTokens, PublicUsageUserAgent } from '../components/PublicAPIKeyUsageLogDetails'
 import { TimingCell, TokensPerSecCell, UsageCacheBadges } from '../components/UsageLogMetrics'
@@ -46,6 +45,7 @@ import ReasoningEffortBadge from '../components/ReasoningEffortBadge'
 import ChannelLogo from '../components/ChannelLogo'
 import ModelLogo from '../components/ModelLogo'
 import DisplayTimezoneSelect from '../components/DisplayTimezoneSelect'
+import LanguageSwitcher from '../components/LanguageSwitcher'
 import APIKeyModelRequestUsageCard from '../components/APIKeyModelRequestUsage'
 import PublicAPIKeyConcurrencyBadge from '../components/PublicAPIKeyConcurrencyBadge'
 import APIKeyChannelBadge from '../components/APIKeyChannelBadge'
@@ -84,8 +84,8 @@ const RANGE_OPTIONS: UsageRange[] = ['today', '7d', '30d', 'all']
 const LOG_PAGE_SIZE_OPTIONS = [10, 20, 25, 50, 100]
 
 export default function APIKeyUsagePortal() {
-  const { t, i18n } = useTranslation()
-  const { siteName, siteLogo } = useBranding()
+  const { t } = useTranslation()
+  const { siteName, siteLogo, defaultLogo } = useBranding()
   const { view } = useParams()
   const navigate = useNavigate()
   const activeView = normalizeUsageView(view)
@@ -106,7 +106,7 @@ export default function APIKeyUsagePortal() {
   const [error, setError] = useState('')
   const [data, setData] = useState<PublicAPIKeyUsageResponse | null>(null)
   const [logFilter, setLogFilter] = useState<PublicAPIKeyUsageLogFilter>({})
-  const logoSrc = siteLogo || DEFAULT_SITE_LOGO
+  const logoSrc = siteLogo || defaultLogo
 
   const reloadSequenceRef = useRef(0)
 
@@ -270,9 +270,7 @@ export default function APIKeyUsagePortal() {
   const toolbar = (
     <div className="flex items-center gap-2">
       <DisplayTimezoneSelect compact className="hidden w-[240px] sm:block" />
-      <Button variant="outline" size="icon-sm" onClick={() => i18n.changeLanguage(i18n.language === 'zh' ? 'en' : 'zh')} title={t('common.themeStyle')}>
-        <Languages className="size-4" />
-      </Button>
+      <LanguageSwitcher variant="outline" align="end" iconClassName="size-4" />
       <CinematicThemeSwitcher size="compact" />
     </div>
   )
@@ -968,7 +966,7 @@ function WindowRow({ label, usage, costLimit, tokenLimit }: { label: string; usa
 }
 
 // WindowResetHint 展示服务端下发的窗口重置/回落时刻(issue #460):
-// fixed(自然日)窗口有确定的清零时刻;sliding 窗口没有单一重置点,
+// fixed(自然日/7天周期)窗口有确定的清零时刻;sliding 窗口没有单一重置点,
 // 只有最早一笔用量滚出窗口、额度开始回落的时间。
 function WindowResetHint({ usage }: { usage: PublicAPIKeyWindowUsage }) {
   const { t } = useTranslation()
@@ -1224,6 +1222,7 @@ const CHANNEL_LABELS: Record<UpstreamChannel, string> = {
   antigravity: 'Antigravity',
   claude: 'Claude',
   kiro: 'Kiro',
+  opencode: 'OpenCode',
 }
 
 function isKnownChannel(channel?: string): channel is UpstreamChannel {

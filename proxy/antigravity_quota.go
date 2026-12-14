@@ -1,13 +1,18 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/security"
 	"github.com/tidwall/gjson"
 )
 
@@ -82,27 +87,81 @@ var antigravitySleep = func(ctx context.Context, d time.Duration) error {
 
 type antigravityQuotaError struct {
 	Kind          antigravityQuotaKind
+	RPCStatus     string
 	Reason        string
+	Violation     string
 	Model         string
 	Message       string
 	RetryDelay    time.Duration
 	HasRetryDelay bool
 }
 
-// parseAntigravityQuotaError classifies a 429/503 error body. ok is false
-// when the body carries no recognisable quota signal, in which case callers
-// keep their generic handling.
-func parseAntigravityQuotaError(statusCode int, body []byte) (antigravityQuotaError, bool) {
-	if statusCode != http.StatusTooManyRequests && statusCode != http.StatusServiceUnavailable {
-		return antigravityQuotaError{}, false
+// Google streaming endpoints sometimes wrap HTTP errors in a singleton array.
+// Only unwrap a single complete error document: picking one item out of a batch
+// could use a different request's retry hint.
+func antigravityGoogleErrorBody(body []byte) []byte {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+		return body
 	}
-	if len(body) == 0 {
-		return antigravityQuotaError{}, false
+	item := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
+	if json.Valid(item) && gjson.GetBytes(item, "error").IsObject() {
+		return item
 	}
+	return body
+}
+
+const (
+	antigravityQuotaViolation = "QUOTA_FAILURE"
+	antigravityZeroQuota      = "ZERO_QUOTA"
+)
+
+// A violation may contain private project, dimension and consumer details.
+// Retain just its presence and whether any limit is zero. A quota ID alone
+// does not establish that other models share the same exhausted window.
+func antigravityQuotaFailure(violations any) string {
+	items, _ := violations.([]any)
+	signal := ""
+	for _, item := range items {
+		violation, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"quotaId", "quotaMetric", "subject", "description"} {
+			if value, _ := violation[key].(string); strings.TrimSpace(value) != "" {
+				signal = antigravityQuotaViolation
+				break
+			}
+		}
+		switch value := violation["quotaValue"].(type) {
+		case string:
+			n, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+			if err != nil {
+				continue
+			}
+			if n == 0 {
+				return antigravityZeroQuota
+			}
+			signal = antigravityQuotaViolation
+		case float64:
+			if value == 0 {
+				return antigravityZeroQuota
+			}
+			if value > 0 {
+				signal = antigravityQuotaViolation
+			}
+		}
+	}
+	return signal
+}
+
+func parseAntigravityRPCError(body []byte) antigravityQuotaError {
 	result := antigravityQuotaError{
 		Message: strings.TrimSpace(gjson.GetBytes(body, "error.message").String()),
 	}
-	rpcStatus := strings.ToUpper(strings.TrimSpace(gjson.GetBytes(body, "error.status").String()))
+	if status := gjson.GetBytes(body, "error.status"); status.Type == gjson.String {
+		result.RPCStatus = strings.ToUpper(strings.TrimSpace(status.String()))
+	}
 	for _, detail := range gjson.GetBytes(body, "error.details").Array() {
 		typeName := detail.Get("@type").String()
 		switch {
@@ -122,9 +181,30 @@ func parseAntigravityQuotaError(statusCode int, body []byte) (antigravityQuotaEr
 			if delay, ok := parseAntigravityRetryDelay(detail.Get("retryDelay")); ok {
 				result.RetryDelay, result.HasRetryDelay = delay, true
 			}
+		case strings.HasSuffix(typeName, "google.rpc.QuotaFailure"):
+			if v := antigravityQuotaFailure(detail.Get("violations").Value()); v != "" && result.Violation != antigravityZeroQuota {
+				result.Violation = v
+			}
 		}
 	}
-	lowerBody := strings.ToLower(string(body))
+	if result.Reason == "" {
+		result.Reason = result.Violation
+	}
+	return result
+}
+
+// parseAntigravityQuotaError classifies a 429/503 error body. ok is false
+// when the body carries no recognisable quota signal, in which case callers
+// keep their generic handling.
+func parseAntigravityQuotaError(statusCode int, body []byte) (antigravityQuotaError, bool) {
+	if statusCode != http.StatusTooManyRequests && statusCode != http.StatusServiceUnavailable {
+		return antigravityQuotaError{}, false
+	}
+	body = bytes.TrimSpace(antigravityGoogleErrorBody(body))
+	if len(body) == 0 || body[0] == '[' {
+		return antigravityQuotaError{}, false
+	}
+	result := parseAntigravityRPCError(body)
 	switch result.Reason {
 	case antigravityReasonModelCapacityExhausted:
 		result.Kind = antigravityQuotaKindModelCapacity
@@ -137,19 +217,36 @@ func parseAntigravityQuotaError(statusCode int, body []byte) (antigravityQuotaEr
 			result.Kind = antigravityQuotaKindRateLimit
 		}
 	default:
+		lowerBody := strings.ToLower(string(body))
 		switch {
+		case statusCode == http.StatusTooManyRequests && result.Violation != "":
+			// Text inside a violation can itself say "quota exhausted" for a
+			// specific metric. It must not cool down unrelated Gemini models.
+			result.Kind = antigravityQuotaKindRateLimit
 		case strings.Contains(lowerBody, "model_capacity_exhausted"):
 			result.Kind = antigravityQuotaKindModelCapacity
 		case strings.Contains(lowerBody, "quota_exhausted") || strings.Contains(lowerBody, "quota exhausted") ||
 			strings.Contains(lowerBody, "exhausted your capacity on this model"):
 			result.Kind = antigravityQuotaKindQuotaExhausted
-		case statusCode == http.StatusTooManyRequests && (rpcStatus == "RESOURCE_EXHAUSTED" || result.HasRetryDelay):
+		case statusCode == http.StatusTooManyRequests && (result.RPCStatus == "RESOURCE_EXHAUSTED" || result.HasRetryDelay):
 			result.Kind = antigravityQuotaKindRateLimit
 		default:
-			return antigravityQuotaError{}, false
+			return antigravityQuotaError{RPCStatus: result.RPCStatus}, false
 		}
 	}
 	return result, true
+}
+
+// Account quota failures span endpoints. Preserve the bounded same-endpoint
+// wait for short bursts, except when the model's limit is explicitly zero.
+func (q antigravityQuotaError) isEndpointIndependent() bool {
+	return q.Reason == antigravityReasonQuotaExhausted ||
+		(q.Violation != "" && q.Kind != antigravityQuotaKindModelCapacity && !q.isInstantRateLimit())
+}
+
+func (q antigravityQuotaError) isInstantRateLimit() bool {
+	return q.Kind == antigravityQuotaKindRateLimit && q.Violation != antigravityZeroQuota &&
+		q.HasRetryDelay && q.RetryDelay > 0 && q.RetryDelay < antigravityInstantRetryThreshold
 }
 
 // parseAntigravityRetryDelay accepts the proto-JSON duration string form
@@ -230,12 +327,8 @@ type antigravitySameEndpointRetryBudget struct {
 
 // retryDelay reports whether a retryable Cloud Code failure should be waited
 // out on the same endpoint and account, and for how long.
-func (b *antigravitySameEndpointRetryBudget) retryDelay(statusCode int, body []byte) (time.Duration, bool) {
+func (b *antigravitySameEndpointRetryBudget) retryDelay(quota antigravityQuotaError) (time.Duration, bool) {
 	if b == nil {
-		return 0, false
-	}
-	quota, ok := parseAntigravityQuotaError(statusCode, body)
-	if !ok {
 		return 0, false
 	}
 	switch quota.Kind {
@@ -250,7 +343,7 @@ func (b *antigravitySameEndpointRetryBudget) retryDelay(statusCode int, body []b
 		}
 		return wait, true
 	case antigravityQuotaKindRateLimit:
-		if !quota.HasRetryDelay || quota.RetryDelay <= 0 || quota.RetryDelay >= antigravityInstantRetryThreshold {
+		if !quota.isInstantRateLimit() {
 			return 0, false
 		}
 		if b.instantAttempts >= antigravityInstantRetryAttempts {
@@ -355,6 +448,120 @@ func antigravityNonPenalizingUpstreamFailure(account *auth.Account, statusCode i
 	}
 	quota, ok := parseAntigravityQuotaError(statusCode, body)
 	return ok && quota.Kind == antigravityQuotaKindModelCapacity
+}
+
+// antigravityBareRefusalAccountThreshold is how many distinct accounts must
+// answer one request with a bare RESOURCE_EXHAUSTED before the gateway treats
+// it as a request-level refusal instead of per-account throttling.
+const antigravityBareRefusalAccountThreshold = 2
+
+// isAntigravityBareResourceExhausted reports a 429 RESOURCE_EXHAUSTED that
+// carries nothing pointing at the credential: no ErrorInfo reason, no
+// QuotaFailure violations, RetryInfo or quotaResetDelay, no Retry-After header.
+func isAntigravityBareResourceExhausted(account *auth.Account, statusCode int, body []byte, resp *http.Response) bool {
+	if account == nil || !account.IsAntigravityAPI() || statusCode != http.StatusTooManyRequests {
+		return false
+	}
+	quota, ok := parseAntigravityQuotaError(statusCode, body)
+	if !ok || quota.Kind != antigravityQuotaKindRateLimit || quota.Reason != "" || quota.HasRetryDelay {
+		return false
+	}
+	// Any well-formed Retry-After is a throttling signal, including "0" and an
+	// HTTP date already in the past: only its absence makes the 429 bare.
+	if resp != nil && normalizedRetryAfter(resp.Header.Get("Retry-After")) != "" {
+		return false
+	}
+	return true
+}
+
+// antigravityBareRefusalTracker counts, within one downstream request, the
+// distinct Antigravity accounts that answered with a bare RESOURCE_EXHAUSTED.
+//
+// Cloud Code answers some request content (issue #972: one sentence in the
+// system prompt) with exactly that bare 429, while the same account still
+// serves other requests and still has quota. Every account answers that
+// content the same way, so rotating only spreads cooldowns and health
+// penalties across the pool until unrelated sessions time out selecting an
+// account. Once a second account repeats the bare 429 for the same request,
+// the request is refused as a whole: no further rotation, no cooldown or
+// penalty on that account, and a downstream error that says why.
+type antigravityBareRefusalTracker struct {
+	accounts map[int64]struct{}
+}
+
+func newAntigravityBareRefusalTracker() *antigravityBareRefusalTracker {
+	return &antigravityBareRefusalTracker{}
+}
+
+// Observe records one upstream failure and reports whether the request has now
+// been refused as a whole.
+func (t *antigravityBareRefusalTracker) Observe(account *auth.Account, statusCode int, body []byte, resp *http.Response) bool {
+	if t == nil || !isAntigravityBareResourceExhausted(account, statusCode, body, resp) {
+		return false
+	}
+	if t.accounts == nil {
+		t.accounts = make(map[int64]struct{}, antigravityBareRefusalAccountThreshold)
+	}
+	t.accounts[account.ID()] = struct{}{}
+	return len(t.accounts) >= antigravityBareRefusalAccountThreshold
+}
+
+// Accounts reports how many distinct accounts returned the bare 429.
+func (t *antigravityBareRefusalTracker) Accounts() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.accounts)
+}
+
+// antigravityRequestRefusedMessage is the downstream message once a request is
+// refused as a whole. It says plainly that no quota signal was present, so
+// clients and operators do not read the 429 as exhausted quota.
+func antigravityRequestRefusedMessage(accounts int) string {
+	return fmt.Sprintf("Antigravity upstream answered this request with a bare RESOURCE_EXHAUSTED on %d accounts, "+
+		"without a QUOTA_EXHAUSTED reason or retry delay. This is usually not exhausted quota: the request content "+
+		"(often a system prompt sentence) was likely refused upstream, so switching accounts will not help.", accounts)
+}
+
+// antigravityRequestRefusedErrorBody wraps the refusal message in a
+// google.rpc-shaped 429 body for the OpenAI/Anthropic-facing error writers.
+func antigravityRequestRefusedErrorBody(accounts int) []byte {
+	body, err := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"code":    http.StatusTooManyRequests,
+			"status":  "RESOURCE_EXHAUSTED",
+			"message": antigravityRequestRefusedMessage(accounts),
+		},
+	})
+	if err != nil {
+		return []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Antigravity upstream refused this request"}}`)
+	}
+	return body
+}
+
+// logAntigravityRequestRefused records that rotation stopped on a request-level
+// refusal.
+func logAntigravityRequestRefused(endpoint string, account *auth.Account, tracker *antigravityBareRefusalTracker) {
+	accountID := int64(0)
+	if account != nil {
+		accountID = account.ID()
+	}
+	log.Printf("[antigravity] request refused upstream: bare RESOURCE_EXHAUSTED on %d accounts (endpoint=%s last_account=%d); stopped rotation without cooldown on the last account",
+		tracker.Accounts(), endpoint, accountID)
+}
+
+// antigravityRefusedRequestFinalBody logs the refusal and returns the body sent
+// downstream in place of the raw upstream 429.
+func antigravityRefusedRequestFinalBody(endpoint string, account *auth.Account, tracker *antigravityBareRefusalTracker) []byte {
+	logAntigravityRequestRefused(endpoint, account, tracker)
+	return antigravityRequestRefusedErrorBody(tracker.Accounts())
+}
+
+// antigravityRefusedRequestFinalMessage logs the refusal and returns the bare
+// message, for writers that build their own native error envelope.
+func antigravityRefusedRequestFinalMessage(endpoint string, account *auth.Account, tracker *antigravityBareRefusalTracker) string {
+	logAntigravityRequestRefused(endpoint, account, tracker)
+	return antigravityRequestRefusedMessage(tracker.Accounts())
 }
 
 // applyAntigravityCooldown turns a Cloud Code 429/503 into a per-(account,
@@ -586,4 +793,144 @@ func ApplyAntigravityCooldown(store *auth.Store, account *auth.Account, statusCo
 	}
 	decision := applyAntigravityCooldownWithPenalty(store, account, statusCode, body, resp, model, false)
 	return !decision.ResetAt.IsZero()
+}
+
+// Google quota violations can include private project and consumer identifiers.
+// Use the same summary for file and console logs without changing the payload
+// the scheduler inspects or returning a truncated fragment of a violation.
+func googleQuotaErrorLogBody(body []byte) []byte {
+	document := antigravityGoogleErrorBody(body)
+	for _, detail := range gjson.GetBytes(document, "error.details").Array() {
+		if strings.HasSuffix(detail.Get("@type").String(), "google.rpc.QuotaFailure") {
+			status, summary := formatGoogleRPCErrorSummary(int(gjson.GetBytes(document, "error.code").Int()), document)
+			return []byte(strings.TrimSpace("google.rpc.QuotaFailure " + status + " " + summary))
+		}
+	}
+	return body
+}
+
+// formatGoogleRPCErrorSummary extracts sanitized Google RPC status, ErrorInfo
+// reason, RetryInfo delay, and upstream model metadata for usage-log error
+// summaries. Non-Google error bodies return empty strings so existing error
+// formatting stays unchanged.
+func formatGoogleRPCErrorSummary(statusCode int, body []byte) (string, string) {
+	if len(body) == 0 {
+		return "", ""
+	}
+	quota := parseAntigravityRPCError(antigravityGoogleErrorBody(body))
+	rpcStatus := quota.RPCStatus
+	meta := make([]string, 0, 2)
+	if quota.HasRetryDelay {
+		meta = append(meta, "retry_delay="+quota.RetryDelay.Round(time.Millisecond).String())
+	}
+	if quota.Model != "" {
+		meta = append(meta, "upstream_model="+quota.Model)
+	}
+	label := quota.Reason
+	if label == "" && statusCode == http.StatusTooManyRequests && rpcStatus == "RESOURCE_EXHAUSTED" {
+		label = "no_error_info"
+	}
+	if label == "" && len(meta) == 0 {
+		return rpcStatus, ""
+	}
+	if label == "" {
+		return rpcStatus, strings.Join(meta, ", ")
+	}
+	if len(meta) == 0 {
+		return rpcStatus, label
+	}
+	return rpcStatus, fmt.Sprintf("%s (%s)", label, strings.Join(meta, ", "))
+}
+
+func antigravitySystemInstructionModeLabel() string {
+	if antigravitySystemInstructionAsUserTurn() {
+		return "user"
+	}
+	return "system"
+}
+
+func formatAntigravityRateLimitDiagnostics(endpoint string, attempt int, account *auth.Account, requestedModel, effectiveModel string, statusCode int, body []byte, resp *http.Response, decision codex429Decision) string {
+	if account == nil || !account.IsAntigravityAPI() || (statusCode != http.StatusTooManyRequests && statusCode != http.StatusServiceUnavailable) {
+		return ""
+	}
+	quota, parsed := parseAntigravityQuotaError(statusCode, body)
+	rpcStatus := quota.RPCStatus
+	if rpcStatus == "" {
+		rpcStatus = "-"
+	}
+	reason := strings.TrimSpace(quota.Reason)
+	if reason == "" {
+		reason = "none"
+	}
+	kind := string(quota.Kind)
+	if !parsed || kind == "" {
+		kind = "unstructured"
+	}
+	retryDelay := "-"
+	if quota.HasRetryDelay {
+		retryDelay = quota.RetryDelay.Round(time.Millisecond).String()
+	}
+	retryAfter := "-"
+	if resp != nil {
+		if header := strings.TrimSpace(resp.Header.Get("Retry-After")); header != "" {
+			retryAfter = header
+		}
+	}
+	upstreamModel := strings.TrimSpace(quota.Model)
+	if upstreamModel == "" {
+		upstreamModel = "-"
+	}
+	wireModel := ""
+	if wire, resolved := antigravityResolvePublicModelForAccount(account, effectiveModel); resolved {
+		wireModel = strings.TrimSpace(wire)
+	}
+	if wireModel == "" {
+		wireModel = strings.TrimSpace(antigravityGeminiResolvedModel(effectiveModel, nil))
+	}
+	if wireModel == "" {
+		wireModel = "-"
+	}
+	cooldownScope := string(decision.Scope)
+	if cooldownScope == "" {
+		cooldownScope = "none"
+	}
+	cooldownReason := strings.TrimSpace(decision.Reason)
+	if cooldownReason == "" {
+		cooldownReason = "-"
+	}
+	cooldownText := "-"
+	if decision.Cooldown > 0 {
+		if decision.Cooldown < time.Second {
+			cooldownText = decision.Cooldown.Round(time.Millisecond).String()
+		} else {
+			cooldownText = decision.Cooldown.Round(time.Second).String()
+		}
+	}
+	line := fmt.Sprintf(
+		"[antigravity] upstream %d (attempt=%d endpoint=%s account=%d model=%s effective_model=%s wire_model=%s rpc_status=%s reason=%s kind=%s retry_delay=%s retry_after=%s upstream_model=%s cooldown_scope=%s cooldown_reason=%s cooldown=%s sys_mode=%s)",
+		statusCode,
+		attempt,
+		firstNonEmptyString(strings.TrimSpace(endpoint), "-"),
+		account.ID(),
+		firstNonEmptyString(strings.TrimSpace(requestedModel), "-"),
+		firstNonEmptyString(strings.TrimSpace(effectiveModel), "-"),
+		wireModel,
+		rpcStatus,
+		reason,
+		kind,
+		retryDelay,
+		retryAfter,
+		upstreamModel,
+		cooldownScope,
+		cooldownReason,
+		cooldownText,
+		antigravitySystemInstructionModeLabel(),
+	)
+	return security.SanitizeLog(line)
+}
+
+func logAntigravityRateLimitDiagnostics(endpoint string, attempt int, account *auth.Account, requestedModel, effectiveModel string, statusCode int, body []byte, resp *http.Response, decision codex429Decision) {
+	if line := formatAntigravityRateLimitDiagnostics(endpoint, attempt, account, requestedModel, effectiveModel, statusCode, body, resp, decision); line != "" {
+		log.Print(line)
+	}
 }

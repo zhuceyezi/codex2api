@@ -29,22 +29,33 @@ import (
 // 目录改写成 Codex 期望的 {"models":[{"slug":...}]}，避免客户端 503 后静默
 // 冻结在本地缓存（选单不全、模型信息联不通）。
 func (h *Handler) CodexModelsManifestHandler(c *gin.Context) {
-	row := apiKeyRowFromContext(c)
+	row := h.modelDiscoveryKey(c)
 	if h.preferScopedCodexManifest(c) {
 		if !h.serveScopedCodexManifest(c, row) {
 			api.SendError(c, api.ErrServiceUnavailable)
 		}
 		return
 	}
-	account := h.scopedCodexManifestAccount(row)
-	if account == nil {
+	planRules := h.store.HasCodexPlanModelRules()
+	accounts := h.scopedCodexManifestAccounts(row, planRules)
+	if len(accounts) == 0 {
 		if !h.serveScopedCodexManifest(c, row) {
 			api.SendError(c, api.ErrServiceUnavailable)
 		}
 		return
 	}
-	restrictManifest := codexManifestNeedsFiltering(row, account)
-	extraModels := h.extraRelayManifestModels(c.Request.Context(), row)
+	account := accounts[0]
+	var policy *codexManifestPolicy
+	if planRules {
+		policy = &codexManifestPolicy{
+			sourceRestricted: account.HasCodexModelAllowlist(),
+			registered:       make(map[string]bool),
+			additions:        make(map[string]bool),
+		}
+	}
+	restrictManifest := policy != nil || codexManifestNeedsFiltering(row, account)
+	records := h.scopedModelRecords(c.Request.Context(), row, policy)
+	extraModels := extraManifestModels(records, policy)
 	// Capability intersections can change when account scope or credentials
 	// change, even if the source descriptor is unchanged. Always fetch a body
 	// and compare the client's validator against the final gateway descriptor.
@@ -75,7 +86,23 @@ func (h *Handler) CodexModelsManifestHandler(c *gin.Context) {
 			return
 		}
 		body, _, filterErr := filterCodexManifest(manifest.Body, manifest.ETag, func(slug string) bool {
-			return codexManifestModelAllowed(row, account, slug)
+			if policy == nil {
+				return codexManifestModelAllowed(row, account, slug)
+			}
+			id := strings.ToLower(strings.TrimSpace(slug))
+			_, program := auth.ParseDaybreakAlias(id)
+			if policy.registered[id] || program != "" {
+				record := records[id]
+				return record != nil && record.backing&modelBackingCodex != 0
+			}
+			// A new upstream slug can precede the local registry. Only admit it
+			// when a visible Codex account's current policy allows it.
+			for _, candidate := range accounts {
+				if candidate.ModelCatalogEligible() && codexManifestModelAllowed(row, candidate, slug) {
+					return true
+				}
+			}
+			return false
 		})
 		if filterErr != nil {
 			api.SendErrorWithStatus(c,
@@ -84,7 +111,7 @@ func (h *Handler) CodexModelsManifestHandler(c *gin.Context) {
 			return
 		}
 		h.learnFetchedManifestAsync(manifest)
-		h.writeMergedCodexManifest(c, body, "", extraModels)
+		h.writeMergedCodexManifestWithRecords(c, body, "", extraModels, records)
 		return
 	}
 
@@ -97,7 +124,7 @@ func (h *Handler) CodexModelsManifestHandler(c *gin.Context) {
 	// 顺手把清单里注册表不认识的新模型学习进注册表（只增不改不删），
 	// 让选单里出现的新模型立即通过请求侧模型校验，无需等手动同步。
 	h.learnFetchedManifestAsync(manifest)
-	h.writeMergedCodexManifest(c, manifest.Body, manifest.ETag, extraModels)
+	h.writeMergedCodexManifestWithRecords(c, manifest.Body, manifest.ETag, extraModels, records)
 }
 
 func (h *Handler) preferScopedCodexManifest(c *gin.Context) bool {
@@ -108,11 +135,11 @@ func (h *Handler) serveScopedCodexManifest(c *gin.Context, row *database.APIKeyR
 	if h == nil || c == nil || row == nil {
 		return false
 	}
-	models := h.scopedModels(c.Request.Context(), row)
-	if len(models) == 0 {
+	records := h.scopedModelRecords(c.Request.Context(), row, nil)
+	if len(records) == 0 {
 		return false
 	}
-	body, err := buildScopedCodexManifest(models)
+	body, err := buildScopedCodexManifestWithRecords(scopedModelsFromRecords(records), records)
 	if err != nil {
 		log.Printf("build scoped Codex manifest: %v", err)
 		return false
@@ -123,16 +150,20 @@ func (h *Handler) serveScopedCodexManifest(c *gin.Context, row *database.APIKeyR
 }
 
 func (h *Handler) writeMergedCodexManifest(c *gin.Context, body []byte, upstreamETag string, extras []api.Model) {
+	h.writeMergedCodexManifestWithRecords(c, body, upstreamETag, extras, nil)
+}
+
+func (h *Handler) writeMergedCodexManifestWithRecords(c *gin.Context, body []byte, upstreamETag string, extras []api.Model, records map[string]*scopedModelRecord) {
 	merged := body
 	if len(extras) > 0 {
-		next, err := mergeCodexManifestModels(body, extras)
+		next, err := mergeCodexManifestModelsWithRecords(body, extras, records)
 		if err != nil {
 			log.Printf("merge relay models into Codex manifest: %v", err)
 		} else {
 			merged = next
 		}
 	}
-	merged = h.applyUpstreamModelCapabilities(c.Request.Context(), apiKeyRowFromContext(c), merged)
+	merged = h.applyUpstreamModelCapabilities(c.Request.Context(), h.modelDiscoveryKey(c), merged)
 	etag := upstreamETag
 	if etag == "" || string(merged) != string(body) {
 		etag = ""
@@ -140,18 +171,26 @@ func (h *Handler) writeMergedCodexManifest(c *gin.Context, body []byte, upstream
 	h.writeCodexManifest(c, merged, etag)
 }
 
-func (h *Handler) extraRelayManifestModels(ctx context.Context, row *database.APIKeyRow) []api.Model {
-	if h == nil || row == nil {
-		return nil
-	}
-	records := h.scopedModelRecords(ctx, row)
+// While collecting the key's scoped catalog, retain the known slugs (including
+// disabled entries) and text models to add to the source account's descriptor.
+type codexManifestPolicy struct {
+	sourceRestricted bool
+	registered       map[string]bool
+	additions        map[string]bool
+}
+
+func extraManifestModels(records map[string]*scopedModelRecord, policy *codexManifestPolicy) []api.Model {
 	extras := make([]api.Model, 0, len(records))
-	for _, record := range records {
+	for key, record := range records {
 		if record == nil {
 			continue
 		}
 		_, daybreak := auth.ParseDaybreakAlias(record.id)
-		if record.backing&(modelBackingRelay|modelBackingGrok|modelBackingAntigravity|modelBackingKiro) == 0 && daybreak == "" {
+		include := record.backing&(modelBackingRelay|modelBackingGrok|modelBackingAntigravity|modelBackingKiro) != 0 || daybreak != ""
+		if policy != nil && !include {
+			include = policy.additions[key] || (record.alias && record.backing == 0)
+		}
+		if !include {
 			continue
 		}
 		extras = append(extras, api.Model{ID: record.id, Object: "model", OwnedBy: scopedModelOwner(record), ImageInput: record.imageInput})
@@ -177,6 +216,7 @@ func (h *Handler) writeCodexManifest(c *gin.Context, body []byte, etag string) {
 type codexReasoningLevel = api.ModelReasoningLevel
 
 type scopedCodexManifestItem struct {
+	MinimalClientVersion       string                `json:"minimal_client_version,omitempty"`
 	ServiceTiers               []map[string]string   `json:"service_tiers,omitempty"`
 	Slug                       string                `json:"slug"`
 	DisplayName                string                `json:"display_name"`
@@ -202,7 +242,12 @@ type scopedCodexManifestItem struct {
 }
 
 func buildScopedCodexManifest(models []api.Model) ([]byte, error) {
+	return buildScopedCodexManifestWithRecords(models, nil)
+}
+
+func buildScopedCodexManifestWithRecords(models []api.Model, records map[string]*scopedModelRecord) ([]byte, error) {
 	fold, levels := antigravityModelChoiceGroups(models)
+	dynamic := addAntigravityDynamicChoices(fold, levels, records)
 	items := make([]scopedCodexManifestItem, 0, len(models))
 	seen := make(map[string]struct{}, len(models))
 	for _, model := range models {
@@ -234,6 +279,10 @@ func buildScopedCodexManifest(models []api.Model) ([]byte, error) {
 			ExperimentalSupportedTools: []string{},
 			TruncationPolicy:           map[string]any{"mode": "tokens", "limit": 10000},
 		}
+		if isGPT63AstraModel(slug) {
+			item.MinimalClientVersion = "0.177.0"
+			item.DisplayName = "GPT-6.3 Astra"
+		}
 		if model.OwnedBy == "kiro" || model.ImageInput || strings.Contains(key, "image") {
 			item.InputModalities = []string{"text", "image"}
 		}
@@ -251,7 +300,23 @@ func buildScopedCodexManifest(models []api.Model) ([]byte, error) {
 			item.DefaultReasoningLevel = antigravityModelChoiceDefaultLevel(slug, available)
 			item.SupportsReasoningSummaries = true
 		}
-		if slug == "gemini-3.8-flash" || (strings.HasPrefix(slug, "gemini-4-") && len(levels[slug]) > 0) {
+		if available := dynamic[slug]; len(available) > 0 {
+			item.DefaultReasoningLevel = antigravityDynamicDefault(available)
+			// Only advertise a window that every visible tier can serve. An
+			// unreported limit on any one of them leaves the window unknown.
+			for i, level := range available {
+				record := records[slug+"-"+level]
+				if i == 0 {
+					item.DisplayName = firstNonEmptyString(record.dynamicName, slug)
+					item.ContextWindow = record.dynamicContext
+				} else {
+					if item.DisplayName != record.dynamicName {
+						item.DisplayName = slug
+					}
+					item.ContextWindow = min(item.ContextWindow, record.dynamicContext)
+				}
+			}
+		} else if slug == "gemini-3.8-flash" || (strings.HasPrefix(slug, "gemini-4-") && len(levels[slug]) > 0) {
 			item.ContextWindow = 1048576
 			// The current OAuth adapter accepts text parts only, even though the
 			// upstream model itself has vision. Advertise the gateway contract.
@@ -268,10 +333,14 @@ func buildScopedCodexManifest(models []api.Model) ([]byte, error) {
 }
 
 func mergeCodexManifestModels(body []byte, extras []api.Model) ([]byte, error) {
+	return mergeCodexManifestModelsWithRecords(body, extras, nil)
+}
+
+func mergeCodexManifestModelsWithRecords(body []byte, extras []api.Model, records map[string]*scopedModelRecord) ([]byte, error) {
 	if len(extras) == 0 {
 		return body, nil
 	}
-	extraBody, err := buildScopedCodexManifest(extras)
+	extraBody, err := buildScopedCodexManifestWithRecords(extras, records)
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +378,17 @@ func mergeCodexManifestModels(body []byte, extras []api.Model) ([]byte, error) {
 		replacedSlugs[definition.id] = true
 		for _, variant := range definition.variants {
 			replacedSlugs[definition.id+"-"+variant.level] = true
+		}
+	}
+	// A scoped key may see only one of the discovered tiers. Remove stale
+	// effort aliases too, without replacing a distinct provider's own slug.
+	for base := range antigravityDynamicChoices(records) {
+		replacedSlugs[base] = true
+		for _, level := range antigravityDynamicLevels {
+			id := base + "-" + level
+			if record := records[id]; record == nil || record.dynamicBase == base {
+				replacedSlugs[id] = true
+			}
 		}
 	}
 	retained := models[:0]
@@ -383,19 +463,14 @@ func (h *Handler) learnManifestModelsAsync(manifestBody []byte, accounts ...*aut
 	h.learnManifestModelRegistryAsync(manifestBody)
 }
 
-// learnFetchedManifestAsync carries the credential generation captured before
-// the upstream request into capability persistence. The response body must
-// never be re-associated with a generation read after a token rotation.
+// Preserve the credential generation captured before the upstream request
+// and the time its response was observed, even if persistence is delayed.
 func (h *Handler) learnFetchedManifestAsync(manifest *CodexModelsManifest) {
 	if manifest == nil {
 		return
 	}
 	if manifest.capabilityAccount != nil {
-		h.learnModelCapabilitiesAsyncAtGeneration(
-			manifest.capabilityAccount,
-			manifest.capabilitySnapshot.CredentialGeneration,
-			manifest.Body,
-		)
+		h.learnModelCapabilitiesAsyncAtObservation(manifest.capabilityAccount, manifest.capabilitySnapshot, manifest.Body)
 	}
 	h.learnManifestModelRegistryAsync(manifest.Body)
 }

@@ -345,6 +345,7 @@ func ExecuteGrokRequest(ctx context.Context, account *auth.Account, requestBody 
 			return nil, ErrInternalError("创建请求失败", err)
 		}
 		applyGrokRequestHeaders(req, account, bearer, headers, conversationBody)
+		applyUpstreamHeaderOverrides(req)
 		if encoding != "" {
 			req.Header.Set("Content-Encoding", encoding)
 		}
@@ -628,6 +629,9 @@ func ExecuteRelayStyleRequest(ctx context.Context, account *auth.Account, reques
 	if account.IsGrokAPI() {
 		return ExecuteGrokRequest(ctx, account, requestBody, proxyOverride, headers)
 	}
+	if account.IsOpenCode() {
+		return ExecuteOpenCodeProtocolRequest(ctx, account, GrokProtocolResponses, nil, requestBody, proxyOverride, headers)
+	}
 	if account.IsKiro() {
 		return ExecuteKiroResponsesRequest(ctx, account, requestBody, proxyOverride, headers)
 	}
@@ -639,6 +643,9 @@ func relayUpstreamEndpointForAccount(account *auth.Account) string {
 	if account.IsGrokAPI() {
 		baseURL, _ := account.GrokCredentials()
 		return grokResponsesEndpoint(baseURL)
+	}
+	if account.IsOpenCode() {
+		return ResolveOpenCodeUpstreamRoute(account, "", GrokProtocolResponses).Endpoint
 	}
 	baseURL, _ := account.OpenAIResponsesCredentials()
 	return auth.OpenAIResponsesEndpoint(baseURL, "/v1/responses")

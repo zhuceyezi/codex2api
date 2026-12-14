@@ -13,7 +13,12 @@ def excluded(name):
         return True
     if filename.endswith(('_test.go', '.tsbuildinfo', '.log', '.test.mjs', '.test.ts', '.test.tsx', '.spec.ts', '.spec.tsx')):
         return True
-    if name in {'DESIGN.md', 'CHANGELOG.md', 'AGENT_IDENTITY_IMPORT.md', '.github/workflows/security-scan.yml'}:
+    if name.startswith('grok-build-main/') or name in {
+        'api/docs/IMPLEMENTATION.md', 'scripts/repro-codex-multi-agent-v2.py',
+        'scripts/run_acceptance_suite.sh',
+    }:
+        return True
+    if name in {'DESIGN.md', 'CHANGELOG.md', 'AGENT_IDENTITY_IMPORT.md', '.github/workflows/security-scan.yml', '.github/workflows/codeql.yml'}:
         return True
     if name.startswith('docs/') and (len(path.parts) != 2 or path.name not in BASIC_DOCS):
         return True

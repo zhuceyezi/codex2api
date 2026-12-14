@@ -64,6 +64,7 @@ func (h *Handler) buildAccountResponse(
 	isAntigravityAccount := strings.EqualFold(upstreamType, auth.UpstreamAntigravity)
 	isClaudeAccount := strings.EqualFold(upstreamType, auth.UpstreamClaude)
 	isKiroAccount := strings.EqualFold(upstreamType, auth.UpstreamKiro)
+	isOpenCodeAccount := strings.EqualFold(upstreamType, auth.UpstreamOpenCode)
 	antigravityAuthKind := ""
 	if isAntigravityAccount {
 		if strings.TrimSpace(row.GetCredential("api_key")) != "" {
@@ -76,6 +77,8 @@ func (h *Handler) buildAccountResponse(
 	var grokBilling json.RawMessage
 	var antigravityQuota json.RawMessage
 	var antigravityPermissions json.RawMessage
+	var antigravityDeclaredModels []string
+	models := row.GetCredentialStringSlice("models")
 	if isGrokAccount {
 		if strings.TrimSpace(row.GetCredential("api_key")) != "" {
 			grokAuthKind = auth.GrokAuthKindAPIKey
@@ -90,7 +93,23 @@ func (h *Handler) buildAccountResponse(
 		}
 	}
 	if isAntigravityAccount {
-		antigravityQuota = antigravityPublishedQuotaJSON(row.GetCredential("antigravity_quota"))
+		quota := antigravityQuotaFromRow(row)
+		if antigravityAuthKind == auth.AntigravityAuthKindAPIKey {
+			if includeDetails {
+				antigravityDeclaredModels = models
+			}
+			models = googleInteractionsAdminModels(models)
+		} else {
+			if len(models) == 0 {
+				models = auth.AntigravityDefaultModelIDs()
+			}
+			models = antigravityPublishedModels(antigravityVisibleModels(models, quota))
+		}
+		if quota != nil {
+			if encoded, err := json.Marshal(antigravityPublishedQuota(*quota)); err == nil {
+				antigravityQuota = encoded
+			}
+		}
 		if raw := strings.TrimSpace(row.GetCredential("antigravity_permissions")); raw != "" && json.Valid([]byte(raw)) {
 			antigravityPermissions = json.RawMessage(raw)
 		} else if raw := strings.TrimSpace(row.GetCredential("antigravity_entitlements")); raw != "" && json.Valid([]byte(raw)) {
@@ -123,6 +142,10 @@ func (h *Handler) buildAccountResponse(
 			grokPlan = &resolved
 		}
 	}
+	responsesIdentityMode := ""
+	if isOpenAIResponsesAccount && includeDetails {
+		responsesIdentityMode = auth.NormalizeResponsesIdentityMode(row.GetCredential(auth.ResponsesIdentityModeCredentialKey))
+	}
 	codexClientMetadataMode := ""
 	if isOpenAIResponsesAccount && includeDetails {
 		codexClientMetadataMode = auth.NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
@@ -141,7 +164,7 @@ func (h *Handler) buildAccountResponse(
 	}
 	// 指纹收敛只作用于 Codex 官方出站路径，中转/Grok 账号不暴露该字段。
 	codexFingerprintMode := ""
-	if !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount {
+	if !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount && !isKiroAccount && !isOpenCodeAccount {
 		codexFingerprintMode = auth.NormalizeCodexFingerprintMode(row.GetCredential(auth.CodexFingerprintModeCredentialKey))
 	}
 	// Claude Code 指纹收敛模式仅 Claude OAuth 账号暴露；绑定时区对所有账号暴露：
@@ -231,9 +254,12 @@ func (h *Handler) buildAccountResponse(
 		Subscription:                 subscriptionStatusViewForRow(row, planType),
 		CodexLastRefreshAt:           row.GetCredential("codex_last_refresh_at"),
 		CodexRefreshError:            row.GetCredential("codex_refresh_error"),
+		ClaudeLastRefreshAt:          claudeRowOAuthRefreshMeta(row, isClaudeAccount, auth.ClaudeLastRefreshAtCredentialKey),
+		ClaudeRefreshError:           claudeRowOAuthRefreshMeta(row, isClaudeAccount, auth.ClaudeRefreshErrorCredentialKey),
+		ClaudeRefreshNextRetryAt:     claudeRowOAuthRefreshMeta(row, isClaudeAccount, auth.ClaudeRefreshNextRetryAtCredentialKey),
 		Status:                       row.Status,
 		ErrorMessage:                 row.ErrorMessage,
-		ATOnly:                       !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
+		ATOnly:                       !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount && !isKiroAccount && !isOpenCodeAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
 		CreditEnabled:                row.CreditEnabled,
 		CreditSkipUsageWindow:        row.CreditSkipUsageWindow,
 		SkipWarmTier:                 row.SkipWarmTier,
@@ -249,8 +275,15 @@ func (h *Handler) buildAccountResponse(
 		KiroLoginSource:              kiroRowString(row, auth.KiroLoginSourceCredentialKey, isKiroAccount),
 		KiroUsage:                    kiroUsageForRow(row, isKiroAccount),
 		KiroPlan:                     kiroPlanForRow(row, isKiroAccount),
+		OpenCodeAPI:                  isOpenCodeAccount,
+		OpenCodeMode:                 openCodeModeForRow(row, isOpenCodeAccount),
+		OpenCodeAnthropicBaseURL:     openCodeRowString(row, auth.OpenCodeAnthropicBaseURLCredentialKey, isOpenCodeAccount),
+		OpenCodeProtocolRules:        openCodeProtocolRulesForRow(row, isOpenCodeAccount),
+		OpenCodeCatalogModels:        openCodeCatalogModelsForRow(row, isOpenCodeAccount),
+		OpenCodeUsage:                openCodeUsageForRow(row, isOpenCodeAccount),
 		ClaudeBaseURL:                row.GetCredential(auth.ClaudeBaseURLCredentialKey),
 		AntigravityAuthKind:          antigravityAuthKind,
+		AntigravityDeclaredModels:    antigravityDeclaredModels,
 		AgentIdentity:                isAgentIdentityCredentialRow(row),
 		GrokAuthKind:                 grokAuthKind,
 		GrokPlan:                     grokPlan,
@@ -266,8 +299,10 @@ func (h *Handler) buildAccountResponse(
 		AntigravitySyncWarning:       row.GetCredential("antigravity_sync_warning"),
 		BaseURL:                      baseURL,
 		BalanceQueryURL:              balanceQueryURL,
-		Models:                       row.GetCredentialStringSlice("models"),
+		Models:                       models,
 		ModelMapping:                 modelMapping,
+		ResponsesIdentityMode:        responsesIdentityMode,
+		IgnoreDefaultTier:            includeDetails && isOpenAIResponsesAccount && row.GetCredentialBool(auth.IgnoreDefaultTierKey) && auth.CustomResponsesRelay(baseURL),
 		CodexClientMetadataMode:      codexClientMetadataMode,
 		CodexPassthroughMode:         codexPassthroughMode,
 		ResponsesUpstreamTransport:   responsesUpstreamTransport,
@@ -306,9 +341,10 @@ func (h *Handler) buildAccountResponse(
 	}
 	// 凭据里只要存在 usage 窗口键(哪怕是空数组)就代表 OAuth usage 采样跑过。
 	resp.ClaudeUsageWindowsProbed = strings.TrimSpace(row.GetCredential(auth.ClaudeUsageWindowsCredentialKey)) != ""
-	if isAntigravityAccount {
-		resp.Models = antigravityPublishedModelsOrDefault(row.GetCredentialStringSlice("models"))
+	if row.IsNativeCodexModelRow() {
+		resp.ModelsSource = row.CodexModelState().Source
 	}
+
 	resp.AutoPause5hThreshold = accountQuotaAutoPauseThreshold(row, "auto_pause_5h_threshold")
 	resp.AutoPause7dThreshold = accountQuotaAutoPauseThreshold(row, "auto_pause_7d_threshold")
 	resp.AutoPause5hDisabled = row.GetCredentialBool("auto_pause_5h_disabled")
@@ -542,6 +578,13 @@ func claudeAccountUsageWindows(row *database.AccountRow) []auth.ClaudeUsageWindo
 	return windows
 }
 
+func claudeRowOAuthRefreshMeta(row *database.AccountRow, isClaude bool, key string) string {
+	if !isClaude || row == nil || claudeAuthKindForRow(row, true) != auth.ClaudeAuthKindOAuth {
+		return ""
+	}
+	return strings.TrimSpace(row.GetCredential(key))
+}
+
 func parseClaudeUsageWindows(raw string) []auth.ClaudeUsageWindow {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -559,6 +602,9 @@ func stripAccountDetailFields(resp *accountResponse) {
 		return
 	}
 	resp.ModelMapping = ""
+	resp.AntigravityDeclaredModels = nil
+	resp.ResponsesIdentityMode = ""
+	resp.IgnoreDefaultTier = false
 	resp.CodexClientMetadataMode = ""
 	resp.CodexPassthroughMode = ""
 	resp.CustomHeaders = nil

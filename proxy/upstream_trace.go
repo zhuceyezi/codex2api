@@ -14,21 +14,30 @@ import (
 
 type upstreamTraceContextKey struct{}
 type upstreamTraceAttempt struct {
-	accountID int64
-	requestID string
-	proxy     auth.ProxyAuditLabel
+	codexSubscription bool
+	reasoningEffort   string
+	accountID         int64
+	requestID         string
+	imagegenRequestID string
+	proxy             auth.ProxyAuditLabel
 	// upstreamTurnState 是上游响应回带的 X-Codex-Turn-State，空串表示没有。
 	upstreamTurnState string
+	// HTTP 分段计时（issue #969），均为相对 client.Do 起点的累计毫秒，0=未观测到。
+	phases upstreamPhaseTiming
 }
 
 type upstreamTraceSnapshot struct {
 	EffectiveReasoningEffort string
+	codexSubscription        bool
+	reasoningEffort          string
 	RequestID                string
 	accountID                int64
 	UpstreamRequestID        string
+	ImagegenRequestID        string
 	Proxy                    auth.ProxyAuditLabel
 	InjectedTurnState        string
 	UpstreamTurnState        string
+	Phases                   upstreamPhaseTiming
 }
 
 func snapshotUpstreamTrace(ctx context.Context) upstreamTraceSnapshot {
@@ -41,9 +50,13 @@ func snapshotUpstreamTrace(ctx context.Context) upstreamTraceSnapshot {
 	result := upstreamTraceSnapshot{RequestID: a.requestID, EffectiveReasoningEffort: a.effectiveReasoningEffort}
 	if a.current != nil {
 		result.accountID = a.current.accountID
+		result.codexSubscription = a.current.codexSubscription
 		result.UpstreamRequestID = a.current.requestID
+		result.ImagegenRequestID = a.current.imagegenRequestID
 		result.Proxy = a.current.proxy
 		result.UpstreamTurnState = a.current.upstreamTurnState
+		result.Phases = a.current.phases
+		result.reasoningEffort = a.current.reasoningEffort
 	}
 	return result
 }
@@ -52,11 +65,17 @@ func (s upstreamTraceSnapshot) apply(input *database.UsageLogInput) {
 	input.RequestID = s.RequestID
 	input.EffectiveReasoningEffort = s.EffectiveReasoningEffort
 	if s.accountID == input.AccountID {
+		input.CodexSubscription = s.codexSubscription
 		input.UpstreamRequestID = s.UpstreamRequestID
+		input.ImagegenRequestID = s.ImagegenRequestID
 		input.UpstreamProxyID = s.Proxy.ID
 		input.UpstreamProxyName = s.Proxy.Name
 		input.InjectedTurnState = s.InjectedTurnState
 		input.UpstreamTurnState = s.UpstreamTurnState
+		s.Phases.apply(input)
+		if s.reasoningEffort != "" {
+			applyResolvedEffort(input, s.reasoningEffort)
+		}
 	}
 }
 
@@ -125,7 +144,8 @@ func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL str
 		label = auth.ProxyAuditLabel{Name: "resin"}
 	}
 	label.Name = security.MaskSensitiveData(label.Name)
-	attempt := &upstreamTraceAttempt{accountID: account.ID(), proxy: label}
+	attempt := &upstreamTraceAttempt{accountID: account.ID(), proxy: label, codexSubscription: !account.IsRelayStyle() && !account.IsCodexAgentIdentity()}
+	attempt.reasoningEffort = responsesTurnFromContext(ctx).effort
 	a.mu.Lock()
 	a.current = attempt
 	requestID, pendingDB := a.requestID, a.pendingDB
@@ -166,6 +186,7 @@ func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL str
 		defer a.mu.Unlock()
 		if a.current == attempt {
 			attempt.requestID = id
+			attempt.imagegenRequestID = security.SafeTruncate(strings.TrimSpace(resp.Header.Get("X-Codex-Imagegen-Request-Id")), 128)
 			if turnState != "" {
 				attempt.upstreamTurnState = turnState
 			}
@@ -190,6 +211,7 @@ func noteUpstreamTurnState(ctx context.Context, state string) {
 func doTracedUpstreamRequest(client *http.Client, req *http.Request, account *auth.Account, proxyURL string) (*http.Response, error) {
 	record := beginUpstreamTrace(req.Context(), account, proxyURL, false)
 	updatePendingUpstreamRequest(req.Context(), req)
+	req = withUpstreamPhaseTrace(req)
 	resp, err := client.Do(req)
 	record(resp)
 	return resp, err
@@ -211,10 +233,16 @@ func populateUpstreamTrace(c *gin.Context, input *database.UsageLogInput) {
 	input.RequestID = a.requestID
 	input.EffectiveReasoningEffort = a.effectiveReasoningEffort
 	if current := a.current; current != nil && current.accountID == input.AccountID {
+		input.CodexSubscription = current.codexSubscription
 		input.UpstreamRequestID = current.requestID
+		input.ImagegenRequestID = current.imagegenRequestID
 		input.UpstreamProxyID = current.proxy.ID
 		input.UpstreamProxyName = current.proxy.Name
 		input.UpstreamTurnState = current.upstreamTurnState
+		current.phases.apply(input)
+		if current.reasoningEffort != "" {
+			applyResolvedEffort(input, current.reasoningEffort)
+		}
 	}
 }
 
@@ -226,4 +254,13 @@ func noteEffectiveReasoningEffort(ctx context.Context, effort string) {
 		a.mu.Unlock()
 		notifyPendingProgress(ctx)
 	}
+}
+
+// The client effort and the active Astra turn may differ after routing or
+// configuration_update. Preserve both for usage and quota attribution.
+func applyResolvedEffort(input *database.UsageLogInput, active string) {
+	if input.ReasoningEffort == "" && input.EffectiveReasoningEffort == "" {
+		input.ReasoningEffort = active
+	}
+	input.EffectiveReasoningEffort = active
 }

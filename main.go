@@ -23,6 +23,7 @@ import (
 	"github.com/codex2api/cache"
 	"github.com/codex2api/config"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/internal/imagestore"
 	"github.com/codex2api/internal/version"
 	"github.com/codex2api/proxy"
@@ -49,6 +50,8 @@ func configureCodexIdleUsageObserver(store *auth.Store) {
 // main 加载配置、初始化存储与路由，并启动 Codex2API HTTP 服务。
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
+	// 日志在输出边界按 CODEX_LANG 翻译(默认 zh,保持原样)。
+	log.SetOutput(i18n.NewLogWriter(os.Stderr))
 	log.Println("Codex2API v2 启动中...")
 
 	// 1. 加载配置 (.env)
@@ -56,6 +59,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("加载核心环境配置失败 (请检查 .env 文件): %v", err)
 	}
+	// .env 由 godotenv 写入进程环境,这里重新读取 CODEX_LANG 以便 .env 中的设置生效。
+	i18n.SetDefault(os.Getenv(i18n.EnvVar))
 	proxy.ConfigureDownstreamKeepaliveFromEnv()
 	if err := proxy.ConfigureCodexIdentityTimeFromEnv(); err != nil {
 		log.Fatal(err)
@@ -444,6 +449,7 @@ func main() {
 	adminHandler.StartAutoActivate5hWindow(backgroundCtx)
 	adminHandler.StartScheduledConnectionTests(backgroundCtx)
 	adminHandler.StartKiroSync(backgroundCtx)
+	adminHandler.StartOpenCodeSync(backgroundCtx)
 	// Grok 账号状态定期探测（默认关，由 grok 系统设置开关/间隔控制）
 	adminHandler.StartGrokStatusProbe(backgroundCtx)
 	// 官方结算用量按天快照：上游只保留 7 天，不落库就永久丢失，长期历史全靠这个任务。
@@ -512,7 +518,7 @@ func main() {
 	handler.SetConversationRecorder(conversations)
 	handler.SetRuntimeCache(tc)
 	handler.StartPromptRequestRetention(backgroundCtx)
-	adminHandler.ConfigurePromptRequestRecords(cfg.PromptRequestRecording)
+	handler.StartBackgroundResponseWorker(backgroundCtx)
 	adminHandler.StartPromptTraceExport(backgroundCtx, cfg.PromptTraceExport)
 	defer handler.CloseAPIKeyAuthCache()
 	adminHandler.SetAPIKeyAuthCacheHandler(handler)

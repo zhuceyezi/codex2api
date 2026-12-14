@@ -174,6 +174,7 @@ func antigravityQuotaGateStateFromSnapshot(snapshot *auth.AntigravityQuotaSnapsh
 func antigravityStateFromRow(row *database.AccountRow) *antigravityAccountState {
 	kind := antigravityAuthKindFromRow(row)
 	rawModels := row.GetCredentialStringSlice("models")
+	gateSnapshot := antigravityQuotaFromRow(row)
 	state := &antigravityAccountState{
 		AccountID: row.ID, CredentialGeneration: row.CredentialGeneration, CredentialKind: kind,
 		Capabilities: []antigravityCapabilityObservation{}, Warnings: []string{},
@@ -189,9 +190,9 @@ func antigravityStateFromRow(row *database.AccountRow) *antigravityAccountState 
 			state.Catalog.Source = "declared"
 		}
 		if len(rawModels) == 0 {
-			rawModels = auth.AntigravityDefaultModelIDs()
 			state.Catalog.Source = "default"
 		}
+		state.Catalog.Models = googleInteractionsAdminModels(rawModels)
 		state.Catalog.Verified = row.GetCredentialBool("antigravity_catalog_verified")
 		state.Catalog.Synchronized = strings.TrimSpace(row.GetCredential("antigravity_catalog_source")) != ""
 		state.Catalog.ObservedAt = state.LastSyncAttemptAt
@@ -212,8 +213,8 @@ func antigravityStateFromRow(row *database.AccountRow) *antigravityAccountState 
 		state.Catalog.Verified = state.LastSyncedAt != "" && len(rawModels) > 0
 		state.Catalog.Synchronized = state.LastSyncedAt != ""
 		state.Catalog.ObservedAt = state.LastSyncedAt
+		state.Catalog.Models = antigravityPublishedModels(antigravityVisibleModels(rawModels, gateSnapshot))
 	}
-	state.Catalog.Models = antigravityPublishedModels(rawModels)
 	if raw := strings.TrimSpace(row.GetCredential("antigravity_permissions")); raw == "" {
 		raw = strings.TrimSpace(row.GetCredential("antigravity_entitlements"))
 		if raw != "" {
@@ -230,14 +231,11 @@ func antigravityStateFromRow(row *database.AccountRow) *antigravityAccountState 
 	}
 	// 门禁视图恒常输出：清除事实后 quota 可能整体为空，前端仍要能区分「无事实、未阻断」
 	// 与「未观测」（Spec §8.2 止血后的可见性）。
-	var gateSnapshot auth.AntigravityQuotaSnapshot
-	if raw := strings.TrimSpace(row.GetCredential("antigravity_quota")); raw != "" {
-		if json.Unmarshal([]byte(raw), &gateSnapshot) == nil {
-			projected := antigravityPublishedQuota(gateSnapshot)
-			state.Quota = &projected
-		}
+	if gateSnapshot != nil {
+		projected := antigravityPublishedQuota(*gateSnapshot)
+		state.Quota = &projected
 	}
-	gate := antigravityQuotaGateStateFromSnapshot(&gateSnapshot, time.Now().UTC())
+	gate := antigravityQuotaGateStateFromSnapshot(gateSnapshot, time.Now().UTC())
 	state.QuotaGate = &gate
 	if raw := strings.TrimSpace(row.GetCredential("antigravity_capabilities")); raw != "" {
 		var observations []antigravityCapabilityObservation
@@ -304,8 +302,11 @@ func (h *Handler) SyncAntigravityAccountState(c *gin.Context) {
 		models := row.GetCredentialStringSlice("models")
 		source := "declared"
 		if len(models) == 0 {
-			models = auth.AntigravityDefaultModelIDs()
+			models = auth.AntigravityAPIKeyDefaultModelIDs()
 			source = "default"
+		} else if len(proxy.GoogleInteractionsModelIDs(models)) == 0 {
+			writeError(c, http.StatusBadRequest, "Google Interactions requires a public Gemini text model")
+			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		applied, mergeErr := h.db.MergeAccountCredentialsForGeneration(ctx, id, row.CredentialGeneration, map[string]any{
@@ -361,8 +362,29 @@ func antigravityProbeStatus(status int) string {
 	return "error"
 }
 
-func antigravityProbeEnvelopeVerified(envelope map[string]any) bool {
+func antigravityProbeEnvelopeVerified(envelope map[string]any, protocol string) bool {
 	if len(envelope) == 0 || envelope["error"] != nil {
+		return false
+	}
+	if protocol == "interactions" {
+		if envelope["object"] != "response" || envelope["status"] != "completed" {
+			return false
+		}
+		output, _ := envelope["output"].([]any)
+		for _, value := range output {
+			item, _ := value.(map[string]any)
+			if item["type"] != "message" {
+				continue
+			}
+			parts, _ := item["content"].([]any)
+			for _, raw := range parts {
+				part, _ := raw.(map[string]any)
+				text, _ := part["text"].(string)
+				if part["type"] == "output_text" && strings.TrimSpace(text) != "" {
+					return true
+				}
+			}
+		}
 		return false
 	}
 	if status, ok := envelope["status"].(string); ok {
@@ -378,7 +400,7 @@ func (h *Handler) antigravityProbeExecutor() antigravityCapabilityExecutor {
 	if h.antigravityCapabilityProbe != nil {
 		return h.antigravityCapabilityProbe
 	}
-	return proxy.ExecuteAntigravityResponsesRequest
+	return proxy.ExecuteAntigravityProbe
 }
 
 func (h *Handler) antigravityProbeRuntimeAccount(ctx context.Context, row *database.AccountRow) (*auth.Account, error) {
@@ -415,20 +437,20 @@ func (h *Handler) ProbeAntigravityAccountCapabilities(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	rawModels := row.GetCredentialStringSlice("models")
-	if len(rawModels) == 0 {
-		rawModels = auth.AntigravityDefaultModelIDs()
-	}
 	// A capability probe chooses a model automatically; disabled placeholders
 	// are only eligible for an explicitly selected connection test.
-	models := proxy.AntigravityPublishedModelIDs(rawModels)
+	models := account.AntigravityModels()
+	protocol := "cloud_code_v1internal"
+	if account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey {
+		// Record a catalog entry, never an alias that might be remapped later.
+		protocol = "interactions"
+		models = proxy.GoogleInteractionsPublicModelIDs(models)
+	} else {
+		models = proxy.AntigravityPublishedModelIDs(models)
+	}
 	if len(models) == 0 {
 		writeError(c, http.StatusBadRequest, "Antigravity account has no probe model")
 		return
-	}
-	protocol := "cloud_code_v1internal"
-	if account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey {
-		protocol = "interactions"
 	}
 	observed := antigravityCapabilityObservation{
 		CredentialGeneration: row.CredentialGeneration, Protocol: protocol, ModelID: models[0], Status: "unavailable", Source: "explicit_probe", ObservedAt: time.Now().UTC(),
@@ -444,7 +466,7 @@ func (h *Handler) ProbeAntigravityAccountCapabilities(c *gin.Context) {
 			observed.Status = "invalid_response"
 		} else if response.StatusCode >= 200 && response.StatusCode < 300 {
 			var envelope map[string]any
-			if !strings.Contains(strings.ToLower(observed.ContentType), "json") || json.Unmarshal(body, &envelope) != nil || !antigravityProbeEnvelopeVerified(envelope) {
+			if !strings.Contains(strings.ToLower(observed.ContentType), "json") || json.Unmarshal(body, &envelope) != nil || !antigravityProbeEnvelopeVerified(envelope, protocol) {
 				observed.Status = "invalid_response"
 			} else {
 				observed.Verified = true

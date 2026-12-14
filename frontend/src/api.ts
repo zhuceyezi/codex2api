@@ -1,6 +1,7 @@
 import { intelligenceQuery, type IntelligenceSettings, type IntelligenceAccount, type IntelligenceRun, type IntelligenceBar, type IntelligencePage } from './lib/intelligenceCheck.ts'
 import { qualityTestFilterQuery, type QualityTestJob, type QualityTestJobsFilter, type QualityTestJobsResponse, type QualityTestPrompt } from './lib/qualityTest.ts'
 import type {
+  SubscriptionStatus,
   AccountEventTrendPoint,
   AccountPortalAuthURLResponse,
   AccountPortalSubmitResponse,
@@ -70,6 +71,11 @@ import type {
   FetchOpenAIResponsesModelsResponse,
   CreateImageJobPayload,
   HealthResponse,
+  OpenCodeImportResponse,
+  OpenCodeMode,
+  OpenCodeModelPreviewRequest,
+  OpenCodeProtocolRule,
+  OpenCodeUsageSnapshot,
   ImageAssetsResponse,
   ImagePromptTemplate,
   ImageJobResponse,
@@ -173,6 +179,14 @@ import type {
 } from './types'
 
 const BASE = '/api/admin'
+
+// Localized request-timeout message; main.tsx wires it to i18n so this module
+// stays importable from plain-node tests.
+let resolveRequestTimeoutMessage: () => string = () => '请求超时，请稍后重试'
+
+export function setRequestTimeoutMessageResolver(resolver: () => string): void {
+  resolveRequestTimeoutMessage = resolver
+}
 export const ADMIN_AUTH_REQUIRED_EVENT = 'codex2api:admin-auth-required'
 const ADMIN_AUTH_RESET_KEY = 'admin_auth_reset_at'
 
@@ -261,7 +275,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     })
   } catch (err) {
     if (timeoutId !== undefined && err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('请求超时，请稍后重试')
+      throw new Error(resolveRequestTimeoutMessage())
     }
     throw err
   } finally {
@@ -338,6 +352,14 @@ async function requestAccountPortal<T>(path: string, options: RequestInit = {}):
 }
 
 export interface PublicKeyUsageAccount {
+  updated_at?: string
+  using_credits?: boolean
+  limit_reason?: 'window_5h' | 'window_7d' | 'quota_paused' | 'quota_paused_5h' | 'quota_paused_7d' | 'rate_limited' | 'cooldown'
+  recovery_at?: string
+  subscription?: Pick<SubscriptionStatus, 'business_status' | 'plan' | 'expires_at' | 'days_remaining' | 'days_overdue' | 'auto_renew' | 'grace_until' | 'last_checked_at' | 'sync_state' | 'renewal_detected_at' | 'last_known_status' | 'timezone'>
+  usage_percent_spark?: number | null
+  usage_updated_at_spark?: string
+  reset_spark_at?: string
   id: number
   name: string
   email: string
@@ -620,6 +642,21 @@ export interface ModelTraceBankUpdateResult extends ModelTraceBankStatus {
   message: string
   added_models?: string[]
   removed_models?: string[]
+}
+
+export interface IPGeoDatabaseStatus {
+  installed: boolean
+  revision?: string
+  source_url?: string
+  size_bytes?: number
+  created_at?: number
+  installed_at?: string
+  default_url: string
+}
+
+export interface IPGeoDatabaseUpdateResult extends IPGeoDatabaseStatus {
+  updated: boolean
+  message: string
 }
 
 export const api = {
@@ -986,6 +1023,80 @@ export const api = {
       method: 'POST',
       timeoutMs: 180_000,
     }),
+  fetchOpenCodeModels: (data: OpenCodeModelPreviewRequest, signal?: AbortSignal) =>
+    request<{ models: string[] }>('/accounts/opencode/models', { method: 'POST', body: JSON.stringify(data), signal }),
+  addOpenCodeAccount: (data: {
+    name?: string
+    email?: string
+    api_key: string
+    mode?: OpenCodeMode
+    base_url?: string
+    anthropic_base_url?: string
+    proxy_url?: string
+    models?: string[]
+    model_mapping?: string
+    protocol_rules?: OpenCodeProtocolRule[]
+    custom_headers?: Record<string, string>
+    auto_sync?: boolean
+  }) =>
+    request<{ id: number; name: string; mode: string; models: number; warnings?: string[] }>('/accounts/opencode', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 60_000,
+    }),
+  updateOpenCodeAccount: (
+    id: number,
+    data: {
+      name?: string
+      email?: string
+      api_key?: string
+      mode?: OpenCodeMode
+      base_url?: string
+      anthropic_base_url?: string
+      proxy_url?: string
+      models?: string[]
+      model_mapping?: string
+      protocol_rules?: OpenCodeProtocolRule[]
+      clear_protocol_rules?: boolean
+      custom_headers?: Record<string, string>
+    },
+  ) =>
+    request<{ id: number; updated: boolean }>(`/accounts/${id}/opencode`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+      timeoutMs: 30_000,
+    }),
+  importOpenCodeAccounts: (data: {
+    content: string | unknown
+    mode?: OpenCodeMode
+    base_url?: string
+    anthropic_base_url?: string
+    proxy_url?: string
+    auto_sync?: boolean
+  }) =>
+    request<OpenCodeImportResponse>('/accounts/opencode/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 180_000,
+    }),
+  exportOpenCodeAccounts: (ids?: number[]) => {
+    const params = new URLSearchParams()
+    if (ids && ids.length > 0) params.set('ids', ids.join(','))
+    const qs = params.toString()
+    return requestNamedBlob(`/accounts/opencode/export${qs ? `?${qs}` : ''}`)
+  },
+  syncOpenCodeAccount: (id: number) =>
+    request<{ id: number; mode: string; models: string[]; usage?: OpenCodeUsageSnapshot; warnings?: string[] }>(
+      `/accounts/${id}/opencode/sync`,
+      { method: 'POST', timeoutMs: 60_000 },
+    ),
+  syncAllOpenCodeAccounts: () =>
+    request<{
+      total: number
+      succeeded: number
+      failed: number
+      results: Array<{ id: number; name: string; success: boolean; models?: number; error?: string; warnings?: string[] }>
+    }>('/accounts/opencode/sync', { method: 'POST', timeoutMs: 180_000 }),
   getKiroSettings: () => request<KiroSettings>('/settings/kiro'),
   updateKiroSettings: (patch: Partial<KiroSettings>) =>
     request<KiroSettings>('/settings/kiro', {
@@ -1060,12 +1171,12 @@ export const api = {
     request<import('./types').SubscriptionRefreshResponse>(`/accounts/${id}/subscription/refresh`, { method: 'POST', timeoutMs: 30_000 }),
   updateAccountScheduler: (id: number, data: UpdateAccountSchedulerRequest) =>
     request<MessageResponse>(`/accounts/${id}/scheduler`, { method: 'PATCH', body: JSON.stringify(data) }),
-  // 设置 OAuth 账号的支持模型白名单;空数组表示清空(该账号可调度所有模型)。返回归一化后的白名单。
+  // 清空 Codex 账号的显式白名单后使用其套餐默认规则。
   updateAccountModels: (id: number, models: string[]) =>
     request<{ models: string[] }>(`/accounts/${id}/models`, { method: 'PATCH', body: JSON.stringify({ models }) }),
-  // 拉取该账号真实的上游模型清单(slug 列表,不落库),供白名单编辑器合并使用。
+  // 自动同步模式适用且没有手工覆盖时，后端会同步保存并返回 saved=true。
   syncAccountModelsUpstream: (id: number) =>
-    request<{ models: string[] }>(`/accounts/${id}/models/sync-upstream`, { method: 'POST' }),
+    request<{ models: string[]; saved?: boolean }>(`/accounts/${id}/models/sync-upstream`, { method: 'POST' }),
   // 用账号自身凭据并发探测系统文本模型(已排除 image),返回确认可用的模型及每个模型的判定明细。只读不落库。
   probeAccountModels: (id: number) =>
     request<{
@@ -1200,7 +1311,7 @@ export const api = {
       body: JSON.stringify({ account_ids: ids }),
     }),
   getChannelTestSettings: () => request<ChannelTestSettingsResponse>('/settings/channel-tests'),
-  updateChannelTestSettings: (patch: Partial<Record<'antigravity' | 'claude' | 'kiro', Partial<ChannelTestSettings>>>) =>
+  updateChannelTestSettings: (patch: Partial<Record<'antigravity' | 'claude' | 'kiro' | 'opencode', Partial<ChannelTestSettings>>>) =>
     request<ChannelTestSettingsResponse>('/settings/channel-tests', {
       method: 'PUT',
       body: JSON.stringify(patch),
@@ -1257,7 +1368,8 @@ export const api = {
     request<MessageResponse>(`/prompt-filter/newapi-bindings/${apiKeyId}`, { method: 'DELETE' }),
   getOpsOverview: (signal?: AbortSignal) => request<OpsOverviewResponse>('/ops/overview', { signal }),
   getRuntimeStatus: () => request<RuntimeStatusResponse>('/runtime-status'),
-  getSystemUpdate: () => request<SystemUpdateInfo>('/system/update', { timeoutMs: 20_000 }),
+  getSystemUpdate: (options?: { force?: boolean }) =>
+    request<SystemUpdateInfo>(options?.force ? '/system/update?force=1' : '/system/update', { timeoutMs: 20_000 }),
   performSystemUpdate: () =>
     // 后端下载上游二进制最长约 10 分钟,客户端给到 11 分钟兜底:既不会误伤慢下载,
     // 又能保证请求最终有界返回,不会无限期卡在“更新中”。
@@ -1370,18 +1482,12 @@ export const api = {
     const searchParams = buildUsageLogSearchParams(params)
     return request<OpsErrorSummary>(`/usage/logs/error-summary?${searchParams.toString()}`)
   },
-  getChartData: (params: {
-    start: string
-    end: string
+  getChartData: (params: UsageLogQueryParams & {
     bucketMinutes: number
-    channel?: string
     signal?: AbortSignal
   }) => {
-    const searchParams = new URLSearchParams()
-    searchParams.set('start', params.start)
-    searchParams.set('end', params.end)
+    const searchParams = buildUsageLogSearchParams(params)
     searchParams.set('bucket_minutes', String(params.bucketMinutes))
-    if (params.channel) searchParams.set('channel', params.channel)
     return request<ChartAggregation>(`/usage/chart-data?${searchParams.toString()}`, {
       signal: params.signal,
     })
@@ -1771,6 +1877,10 @@ export const api = {
   updateModelTraceBank: () =>
     request<ModelTraceBankUpdateResult>('/modeltrace/bank/update', { method: 'POST', timeoutMs: 120_000 }),
   resetModelTraceBank: () => request<ModelTraceBankStatus>('/modeltrace/bank', { method: 'DELETE' }),
+  getIPGeoDatabase: () => request<IPGeoDatabaseStatus>('/ip-geo'),
+  updateIPGeoDatabase: (url: string) =>
+    request<IPGeoDatabaseUpdateResult>('/ip-geo/update', { method: 'POST', body: JSON.stringify({ url }), timeoutMs: 270_000 }),
+  deleteIPGeoDatabase: () => request<IPGeoDatabaseStatus>('/ip-geo', { method: 'DELETE' }),
 	updateOfficialPricingSyncConfig: (config: Pick<OfficialPricingSyncConfig, 'enabled' | 'interval_minutes' | 'include_openai' | 'include_grok' | 'include_claude'>) =>
 		request<OfficialPricingSyncConfig>('/model-pricing/official-sync/config', {
 			method: 'PUT',

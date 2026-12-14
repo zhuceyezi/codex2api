@@ -37,10 +37,10 @@ func (h *Handler) GeminiListModels(c *gin.Context) {
 	}
 	row := apiKeyRowFromContext(c)
 	if row == nil {
-		c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+		c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 		return
 	}
-	models := geminiNativeModelEntries(h.scopedModels(ctx, row))
+	models := h.scopedGeminiEntries(ctx, row)
 	c.JSON(http.StatusOK, gin.H{"models": models})
 }
 
@@ -57,7 +57,12 @@ func (h *Handler) GeminiGetModel(c *gin.Context) {
 		})
 		return
 	}
-	if h.enforceAPIKeyLimitsAndReply(c, normalizeGeminiPublicModel(action)) {
+	modelID := normalizeGeminiPublicModel(action)
+	dynamic, _ := h.resolveAntigravityDynamicTier(c, modelID, "", nil)
+	if dynamic.base != "" {
+		modelID = dynamic.id()
+	}
+	if h.enforceAPIKeyLimitsAndReply(c, modelID) {
 		return
 	}
 	ctx := context.Background()
@@ -75,8 +80,7 @@ func (h *Handler) GeminiGetModel(c *gin.Context) {
 		})
 		return
 	}
-	modelID := normalizeGeminiPublicModel(action)
-	for _, entry := range geminiNativeModelEntries(h.scopedModels(ctx, row)) {
+	for _, entry := range h.scopedGeminiEntries(ctx, row) {
 		name, _ := entry["name"].(string)
 		if normalizeGeminiPublicModel(name) == modelID {
 			c.JSON(http.StatusOK, entry)
@@ -90,6 +94,18 @@ func (h *Handler) GeminiGetModel(c *gin.Context) {
 			"status":  "NOT_FOUND",
 		},
 	})
+}
+
+// Interactions accounts serve the OpenAI/Anthropic adapters only. The
+// native list and lookup must agree with the OAuth-only execution filter.
+func (h *Handler) scopedGeminiEntries(ctx context.Context, row *database.APIKeyRow) []map[string]any {
+	records := h.scopedModelRecords(ctx, row, nil)
+	for key, record := range records {
+		if !record.nativeGemini {
+			delete(records, key)
+		}
+	}
+	return geminiNativeModelEntries(scopedModelsFromRecords(records))
 }
 
 func geminiNativeModelEntries(models []api.Model) []map[string]any {
@@ -156,6 +172,14 @@ func (h *Handler) GeminiModelsAction(c *gin.Context) {
 		return
 	}
 
+	dynamic, dynamicErr := h.resolveAntigravityDynamicTier(c, model, geminiNativeThinkingLevel(rawBody), nil)
+	if dynamicErr != nil {
+		writeGeminiNativeError(c, http.StatusBadRequest, dynamicErr.Message)
+		return
+	}
+	if dynamic.base != "" {
+		model = dynamic.id()
+	}
 	switch method {
 	case "generateContent":
 		h.handleGeminiGenerateContent(c, model, rawBody, false)
@@ -172,6 +196,22 @@ func (h *Handler) GeminiModelsAction(c *gin.Context) {
 			},
 		})
 	}
+}
+
+// Gemini clients can mix REST and protobuf spellings at each nesting level.
+func geminiNativeThinkingLevel(body []byte) string {
+	for _, generation := range []string{"generationConfig", "generation_config"} {
+		config := gjson.GetBytes(body, generation)
+		for _, key := range []string{"thinkingConfig", "thinking_config"} {
+			thinking := config.Get(key)
+			for _, field := range []string{"thinkingLevel", "thinking_level"} {
+				if level := thinking.Get(field).String(); level != "" {
+					return level
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // geminiCountTokensInboundEndpoint 返回 native countTokens 入口的入站端点标识，
@@ -430,6 +470,7 @@ func forwardGeminiNativeStreamGuarded(c *gin.Context, body io.Reader, startedAt 
 		usage.observe(data)
 		if result.firstTokenMs == 0 && !startedAt.IsZero() && isUpstreamResponseStartResult(gjson.ParseBytes(data)) {
 			result.firstTokenMs = max(int(time.Since(startedAt).Milliseconds()), 1)
+			noteUpstreamFirstToken(c)
 		}
 		frame := "data: " + string(data) + "\n\n"
 		var written int
@@ -469,7 +510,7 @@ func writeGeminiNativeError(c *gin.Context, status int, message string) {
 	case http.StatusNotFound:
 		statusName = "NOT_FOUND"
 	}
-	payload := gin.H{"error": gin.H{"code": status, "message": message, "status": statusName}}
+	payload := gin.H{"error": gin.H{"code": status, "message": clientMessage(c, message), "status": statusName}}
 	if !c.Writer.Written() {
 		c.Header("Content-Type", "application/json; charset=utf-8")
 		c.JSON(status, payload)
@@ -548,6 +589,7 @@ func (h *Handler) handleGeminiGenerateContent(c *gin.Context, model string, rawB
 	var lastBody []byte
 	retryExclusions := newRetryAccountExclusions()
 	antigravityRefreshRetried := map[int64]bool{}
+	antigravityBareRefusals := newAntigravityBareRefusalTracker()
 	apiKeyID := requestAPIKeyID(c)
 	sessionIdentity := resolveRequestSessionIdentity(c.Request.Header, rawBody)
 	accountFilter = applyAffinityGroupRouting(c, sessionIdentity, accountFilter)
@@ -583,10 +625,10 @@ func (h *Handler) handleGeminiGenerateContent(c *gin.Context, model string, rawB
 			}
 			if h.accountPoolConcurrencySaturated(apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy) {
 				setConcurrencySaturatedRetryAfter(c)
-				c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 				return
 			}
-			c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(model))
+			c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError(model)))
 			return
 		}
 
@@ -661,7 +703,8 @@ func (h *Handler) handleGeminiGenerateContent(c *gin.Context, model string, rawB
 			}
 
 			antigravityRefreshFailed := resp.StatusCode == http.StatusUnauthorized && antigravityRefreshRetried[account.ID()]
-			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !antigravityRefreshFailed && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) {
+			antigravityRequestRefused := antigravityBareRefusals.Observe(account, resp.StatusCode, errBody, resp)
+			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !antigravityRefreshFailed && !antigravityRequestRefused && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
 			h.store.Release(account)
@@ -670,8 +713,12 @@ func (h *Handler) handleGeminiGenerateContent(c *gin.Context, model string, rawB
 
 			log.Printf("Gemini native upstream error (attempt %d, status %d, %s): %s", attempt+1, resp.StatusCode, inboundEndpoint, upstreamErrorConsoleBody(errBody))
 			logUpstreamError(inboundEndpoint, resp.StatusCode, model, account.ID(), errBody)
-			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, model)
-			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+			var decision codex429Decision
+			if !antigravityRequestRefused {
+				decision = h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, model)
+			}
+			logAntigravityRateLimitDiagnostics(inboundEndpoint, attempt+1, account, model, model, resp.StatusCode, errBody, resp, decision)
+			shouldRetry := !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:         account.ID(),
 				Endpoint:          inboundEndpoint,
@@ -695,6 +742,13 @@ func (h *Handler) handleGeminiGenerateContent(c *gin.Context, model string, rawB
 				continue
 			}
 			if !claimContinuousRetryTerminal(c, continuousRetryProtocolGemini) {
+				return
+			}
+			if antigravityRequestRefused {
+				// The refusal is our own error, so it keeps the native Gemini
+				// envelope (integer code + status) rather than the generic
+				// upstream rewrite sendFinalUpstreamError applies.
+				writeGeminiNativeError(c, http.StatusTooManyRequests, antigravityRefusedRequestFinalMessage(inboundEndpoint, account, antigravityBareRefusals))
 				return
 			}
 			h.sendFinalUpstreamError(c, resp.StatusCode, errBody)

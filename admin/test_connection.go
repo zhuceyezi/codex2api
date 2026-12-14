@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/proxy"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -91,7 +93,7 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 	idStr := c.Param("id")
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的账号 ID"})
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
 		return
 	}
 
@@ -101,12 +103,12 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 	isTransient := false
 	if account == nil {
 		if quality != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "账号不在运行时池中"})
+			writeError(c, http.StatusNotFound, "账号不在运行时池中")
 			return
 		}
 		transient, buildErr := h.store.BuildTransientAccountByID(c.Request.Context(), id)
 		if buildErr != nil || transient == nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "账号不在运行时池中"})
+			writeError(c, http.StatusNotFound, "账号不在运行时池中")
 			return
 		}
 		account = transient
@@ -125,7 +127,7 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 	isOpenAIResponsesAccount := account.IsRelayStyle() && !isClaudeAccount && !isAntigravityAccount
 	// Agent Identity 无 AT，凭私钥动态签名，跳过 AT 预检（请求走 Codex 执行器动态签名）。
 	if !isOpenAIResponsesAccount && !isAntigravityAccount && !account.IsCodexAgentIdentity() && account.GetAccessToken() == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "账号没有可用的 Access Token，请先刷新"})
+		writeError(c, http.StatusBadRequest, "账号没有可用的 Access Token，请先刷新")
 		return
 	}
 	// Antigravity OAuth 号的 AT 会过期；测连前若已无 AT，先用 RT 换一次，
@@ -133,14 +135,14 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 	if isAntigravityAccount && !isTransient && account.AntigravityAuthKind() == auth.AntigravityAuthKindOAuth {
 		if _, bearer := account.AntigravityCredentials(); bearer == "" {
 			if refreshErr := h.store.RefreshAntigravityAccount(c.Request.Context(), account); refreshErr != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "Antigravity 账号没有可用的 Access Token，刷新失败: " + refreshErr.Error()})
+				writeError(c, http.StatusBadRequest, "Antigravity 账号没有可用的 Access Token，刷新失败: "+refreshErr.Error())
 				return
 			}
 		}
 	}
 	if !isTransient {
 		if err := h.ensureKiroBearer(c.Request.Context(), account); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Kiro 账号令牌刷新失败: " + err.Error()})
+			writeError(c, http.StatusBadRequest, "Kiro 账号令牌刷新失败: "+err.Error())
 			return
 		}
 	}
@@ -149,19 +151,19 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 	if quality != nil {
 		requestedModel = quality.Model
 		if err := h.validateQualityTestForAccount(c.Request.Context(), account, *quality); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			writeError(c, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
 	testModel, err := h.connectionTestModelForAccount(c.Request.Context(), account, requestedModel)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	prompt := c.Query("prompt")
 	hasPrompt := quality == nil && c.Request.URL.Query().Has("prompt")
 	if hasPrompt && (strings.TrimSpace(prompt) == "" || len([]rune(prompt)) > auth.MaxTestContentRunes) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("测试内容不能为空，且不能超过 %d 个字符", auth.MaxTestContentRunes)})
+		writeError(c, http.StatusBadRequest, fmt.Sprintf("测试内容不能为空，且不能超过 %d 个字符", auth.MaxTestContentRunes))
 		return
 	}
 	claudeSecurityCfg := h.store.ClaudeSecurityConfig()
@@ -169,7 +171,7 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 	if quality != nil {
 		payload, err = buildQualityTestPayload(account, testModel, *quality, claudeSecurityCfg)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			writeError(c, http.StatusBadRequest, err.Error())
 			return
 		}
 	} else if hasPrompt {
@@ -294,6 +296,8 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 					h.store.MarkDeactivatedWorkspace(account, errMsg)
 				} else if account.IsKiro() {
 					proxy.ApplyKiroCooldown(h.store, account, resp.StatusCode, errBody)
+				} else if account.IsOpenCode() {
+					proxy.ApplyOpenCodeCooldown(h.store, account, resp.StatusCode, errBody, resp)
 				}
 			case http.StatusTooManyRequests:
 				// Grok 虽是 relay 风格，但有自己的免费额度语义（free-usage-exhausted → 24h），
@@ -303,6 +307,8 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 					proxy.ApplyAntigravityCooldown(h.store, account, resp.StatusCode, errBody, resp, testModel)
 				} else if account.IsKiro() {
 					proxy.ApplyKiroCooldown(h.store, account, resp.StatusCode, errBody)
+				} else if account.IsOpenCode() {
+					proxy.ApplyOpenCodeCooldown(h.store, account, resp.StatusCode, errBody, resp)
 				} else if isOpenAIResponsesAccount && !account.IsGrokAPI() {
 					h.store.MarkCooldown(account, time.Minute, "rate_limited")
 				} else {
@@ -820,6 +826,7 @@ func applyUsageLimitedTestState(store *auth.Store, account *auth.Account, state 
 // sendTestEvent 发送 SSE 事件
 func sendTestEvent(c *gin.Context, event testEvent) {
 	rememberConnectionTestError(c, event)
+	event.Error = i18n.ForRequest(c.Request, event.Error)
 	data, err := json.Marshal(event)
 	if err != nil {
 		log.Printf("序列化测试事件失败: %v", err)
@@ -1053,6 +1060,9 @@ func (h *Handler) connectionTestModelForAccount(ctx context.Context, account *au
 	if account != nil && account.IsKiro() {
 		return kiroConnectionTestModel(account, requested, h.channelTestSettingsForAccount(ctx, account).TestModel)
 	}
+	if account != nil && account.IsOpenCode() {
+		return openCodeConnectionTestModel(account, requested, h.channelTestSettingsForAccount(ctx, account).TestModel)
+	}
 	if account == nil || !account.IsRelayStyle() {
 		if requested == "" {
 			return h.connectionTestModel(ctx), nil
@@ -1107,12 +1117,19 @@ func isTextConnectionModel(model string) bool {
 	return model != "" && !strings.Contains(model, "image")
 }
 
-// antigravityConnectionTestModels projects the account's catalog for explicit
-// admin tests. Disabled placeholders keep their original ID here, while normal
-// inference and automatic test selection continue to exclude them.
+// Shared quality-test and channel settings menus offer only active IDs.
 func antigravityConnectionTestModels(account *auth.Account) []string {
+	return slices.DeleteFunc(antigravityDiagnosticModels(account), proxy.AntigravityDisabledModel)
+}
+
+// Only an explicit connection test may target a disabled placeholder still
+// present in the account catalog.
+func antigravityDiagnosticModels(account *auth.Account) []string {
 	if account == nil {
 		return nil
+	}
+	if account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey {
+		return proxy.AntigravityAccountModelIDs(account)
 	}
 	published := proxy.AntigravityAdminModelIDs(account.AntigravityModels())
 	models := make([]string, 0, len(published))
@@ -1129,7 +1146,7 @@ func antigravityConnectionTestModels(account *auth.Account) []string {
 // 各级默认（渠道设置、全局测试模型），再偏向版本最新的 flash 低档，最后才落到
 // 第一个未冷却的模型。
 func antigravityConnectionTestModel(account *auth.Account, requested string, defaultModels ...string) (string, error) {
-	models := antigravityConnectionTestModels(account)
+	models := antigravityDiagnosticModels(account)
 	if len(models) == 0 {
 		return "", fmt.Errorf("该 Antigravity 账号没有可用于测试的文本模型")
 	}
@@ -1142,13 +1159,7 @@ func antigravityConnectionTestModel(account *auth.Account, requested string, def
 		}
 		return "", fmt.Errorf("该 Antigravity 账号不支持测试模型: %s", requested)
 	}
-	enabled := models[:0]
-	for _, model := range models {
-		if !proxy.AntigravityDisabledModel(model) {
-			enabled = append(enabled, model)
-		}
-	}
-	models = enabled
+	models = slices.DeleteFunc(models, proxy.AntigravityDisabledModel)
 	if len(models) == 0 {
 		return "", errAntigravityNoEnabledTestModel
 	}
@@ -1776,6 +1787,8 @@ func (h *Handler) runSingleBatchTest(ctx context.Context, acc *auth.Account) (st
 			proxy.ApplyAntigravityCooldown(h.store, acc, resp.StatusCode, body, resp, testModel)
 		} else if acc.IsKiro() {
 			proxy.ApplyKiroCooldown(h.store, acc, resp.StatusCode, body)
+		} else if acc.IsOpenCode() {
+			proxy.ApplyOpenCodeCooldown(h.store, acc, resp.StatusCode, body, resp)
 		} else if acc.IsRelayStyle() && !acc.IsGrokAPI() {
 			h.store.MarkCooldown(acc, time.Minute, "rate_limited")
 		} else {

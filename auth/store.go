@@ -160,6 +160,7 @@ func NormalizeTestContent(content string) string {
 // Account 运行时账号状态
 type Account struct {
 	daybreak                  database.DaybreakSnapshot
+	codexPlanModels           *codexPlanModelPolicy
 	codexLiteSupport          map[string]bool
 	codexCapabilityGeneration int64
 	codexCapabilityObservedAt int64
@@ -197,12 +198,12 @@ type Account struct {
 	AntigravityHardBlocked     bool
 	AntigravityHardBlockReason string
 	// antigravityQuota* 是 antigravity_quota 凭据投影出的调度排序键（已用百分比），
-	// 见 scheduling_usage_key.go；随控制面同步快照更新。antigravityModelMaxOutput
-	// 是同一快照里各上游模型自报的最大输出 token(键为小写模型 ID)。
+	// 见 scheduling_usage_key.go；随控制面同步快照更新。antigravityCatalog
+	// 是同一快照的只读模型索引，随目录发布整体替换。
 	antigravityQuotaUsedPercent float64
 	antigravityQuotaObservedAt  time.Time
 	antigravityQuotaValid       bool
-	antigravityModelMaxOutput   map[string]int
+	antigravityCatalog          *antigravityCatalogIndex
 	// AntigravityQuota 是 credentials JSON 中 antigravity_quota 的内存 V2 投影，
 	// 受 a.mu 保护；由账号装载、client.Sync 落库后与 outbox consumer 投影共同更新。
 	AntigravityQuota AntigravityQuotaSnapshot
@@ -218,9 +219,14 @@ type Account struct {
 	antigravityPenaltyAt    time.Time
 	BaseURL                 string
 	APIKey                  string
+	codexModelsSource       string
+	codexModelsRevision     int64
 	Models                  []string
 	ModelMapping            string
 	CodexClientMetadataMode string
+	// ResponsesIdentityMode controls gateway-generated identity for OpenAI Responses API accounts.
+	ResponsesIdentityMode string
+	IgnoreDefaultTier     bool
 	// CodexPassthroughMode 是 OpenAI Responses 中转账号的 Codex 身份透传档位
 	// （off / auto / always），见 codex passthrough 常量定义。
 	CodexPassthroughMode string
@@ -248,6 +254,8 @@ type Account struct {
 	ClaudeClientVersionOverride  string
 	// Kiro 是 upstream_type=kiro 账号的专有凭据投影（见 kiro_account.go）。
 	Kiro KiroCredential
+	// OpenCode 是 upstream_type=opencode 账号的专有凭据投影（见 opencode_account.go）。
+	OpenCode OpenCodeCredential
 	// claudeSessionWindow 是 Claude 账号的全局默认并发会话窗口数(装载时从系统设置
 	// 快照,>0 时作为无账号级/分组覆盖时的基础并发回退)。
 	claudeSessionWindow int64
@@ -428,6 +436,10 @@ type Account struct {
 	// 仅内存态。刷新成功或人工清理(ClearCooldown)清零;达到
 	// permanentRefreshFailureTerminalLimit 后转 error 终态并退出恢复探测轮换。
 	PermanentRefreshFailures int
+	// claudeRefreshFailures / claudeRefreshNextRetryAt 记录 Claude OAuth
+	// 后台续期的瞬时错误退避状态（受 a.mu 保护）。刷新成功、凭据变更或人工清理后清零。
+	claudeRefreshFailures    int
+	claudeRefreshNextRetryAt time.Time
 	// LastFailureKind 记录最近一次失败的归因（与 ReportRequestFailure 的 kind
 	// 同义），仅内存态。用于把"传输层抖动"与"账号自身有问题"区分开，见
 	// recomputeSchedulerLocked 里对孤立断流的豁免。
@@ -630,6 +642,9 @@ func (a *Account) hasDispatchCredentialLocked() bool {
 		// API Key 直接可调度；OAuth 需等 AT 刷出（RT-only 由后台/lazy 刷新补齐）
 		return strings.TrimSpace(a.APIKey) != "" || strings.TrimSpace(a.AccessToken) != ""
 	}
+	if a.isOpenCodeLocked() {
+		return strings.TrimSpace(a.APIKey) != ""
+	}
 	if a.isCodexAgentIdentityLocked() {
 		// Agent Identity 无 AT：私钥即凭据，可直接调度（task_id 于请求前惰性注册）。
 		return true
@@ -667,8 +682,7 @@ func (a *Account) SupportsOpenAIResponsesModel(model string) bool {
 	return false
 }
 
-// SupportsCodexModel 判断 Codex OAuth 账号能否服务指定模型。
-// Models 为空表示未配置白名单，放行全部模型；非空时按大小写不敏感精确匹配。
+// SupportsCodexModel matches the effective text-model allowlist for a Codex account.
 func (a *Account) SupportsCodexModel(model string) bool {
 	if a == nil {
 		return false
@@ -679,10 +693,11 @@ func (a *Account) SupportsCodexModel(model string) bool {
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if len(a.Models) == 0 {
+	models := a.effectiveCodexModelsLocked()
+	if len(models) == 0 {
 		return true
 	}
-	for _, candidate := range a.Models {
+	for _, candidate := range models {
 		if strings.EqualFold(strings.TrimSpace(candidate), model) {
 			return true
 		}
@@ -690,7 +705,7 @@ func (a *Account) SupportsCodexModel(model string) bool {
 	return false
 }
 
-// CodexModels 返回 Codex OAuth 账号配置的支持模型白名单（空表示放行全部）。
+// CodexModels returns only the account override so editing it preserves inheritance.
 func (a *Account) CodexModels() []string {
 	if a == nil {
 		return []string{}
@@ -808,10 +823,30 @@ func (a *Account) EffectiveAccountID() string {
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	return a.effectiveAccountIDLocked()
+}
+
+func (a *Account) effectiveAccountIDLocked() string {
 	if v := openaiidentity.WorkspaceOverrideFromHeaders(a.CustomHeaders); v != "" {
 		return v
 	}
 	return strings.TrimSpace(a.AccountID)
+}
+
+// CodexOAuthCredentials snapshots the bearer token and workspace for official
+// Codex accounts. Legacy records have no upstream_type. Relay or agent identity
+// records must not supply their credentials to an official OAuth-only endpoint.
+func (a *Account) CodexOAuthCredentials() (token, workspace string) {
+	if a == nil {
+		return "", ""
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	upstream := strings.TrimSpace(a.UpstreamType)
+	if (upstream != "" && !strings.EqualFold(upstream, "codex")) || strings.EqualFold(strings.TrimSpace(a.CodexAuthMode), CodexAuthModeAgentIdentity) {
+		return "", ""
+	}
+	return strings.TrimSpace(a.AccessToken), a.effectiveAccountIDLocked()
 }
 
 // AccountIDOverridden 判断自定义请求头是否把流量导向了与 OAuth 身份不同的空间。
@@ -2484,6 +2519,12 @@ func cooldownMatchesReset(cooldownUntil, resetAt time.Time) bool {
 // Authentication failures retain the higher priority used by the runtime cache.
 // The caller must hold a.mu.
 func (a *Account) usageCooldownTargetLocked(now, resetAt time.Time, reason string) (time.Time, string, bool) {
+	// An expired 401 is eligible for verification, not for replacement by a
+	// quota cooldown. While it is active, the normal max-deadline rule below
+	// can extend it without changing the authorization reason.
+	if a.hasCodexAuthorizationCooldownLocked() && !now.Before(a.CooldownUtil) {
+		return a.CooldownUtil, a.CooldownReason, false
+	}
 	if a.Status == StatusCooldown && now.Before(a.CooldownUtil) {
 		if reason == ResponsesRateLimitedCooldownReason && a.usageWindowCooldownLocked() {
 			if resetAt.Before(a.CooldownUtil) {
@@ -2749,20 +2790,26 @@ func (a *Account) MarkUsageFrameObserved(kind string, at time.Time) {
 // It intentionally avoids GetSchedulerDebugSnapshot and other recomputing
 // getters, which are too expensive for a one-second cadence over a large page.
 type AccountLiveUsageSnapshot struct {
-	QuotaPauseWindow    string
-	Status              string
-	UsingCredits        bool
-	PlanType            string
-	CreditsValid        bool
-	Credits             CreditBalanceSnapshot
-	UsagePercent5h      float64
-	UsagePercent5hValid bool
-	Reset5hAt           time.Time
-	UsageUpdatedAt5h    time.Time
-	UsagePercent7d      float64
-	UsagePercent7dValid bool
-	Reset7dAt           time.Time
-	UsageUpdatedAt      time.Time
+	CooldownUntil          time.Time
+	Window7dSeconds        int64
+	UsagePercentSpark      float64
+	UsagePercentSparkValid bool
+	ResetSparkAt           time.Time
+	UsageUpdatedAtSpark    time.Time
+	QuotaPauseWindow       string
+	Status                 string
+	UsingCredits           bool
+	PlanType               string
+	CreditsValid           bool
+	Credits                CreditBalanceSnapshot
+	UsagePercent5h         float64
+	UsagePercent5hValid    bool
+	Reset5hAt              time.Time
+	UsageUpdatedAt5h       time.Time
+	UsagePercent7d         float64
+	UsagePercent7dValid    bool
+	Reset7dAt              time.Time
+	UsageUpdatedAt         time.Time
 	// UsageFrameLastAt/Kind record the last WS quota frame ingested for this
 	// account, as opposed to snapshots that only advance on WHAM probes.
 	UsageFrameLastAt   time.Time
@@ -2779,22 +2826,28 @@ func (a *Account) GetAccountLiveUsageSnapshot() AccountLiveUsageSnapshot {
 	defer a.mu.RUnlock()
 	now := time.Now()
 	return AccountLiveUsageSnapshot{
-		QuotaPauseWindow:    a.quotaAutoPauseWindowLocked(now),
-		Status:              a.runtimeStatusLocked(now),
-		UsingCredits:        a.usingCreditsLocked(now),
-		PlanType:            a.PlanType,
-		CreditsValid:        a.CreditsValid,
-		Credits:             a.creditSnapshotLocked(),
-		UsagePercent5h:      a.UsagePercent5h,
-		UsagePercent5hValid: a.UsagePercent5hValid,
-		Reset5hAt:           a.Reset5hAt,
-		UsageUpdatedAt5h:    a.UsageUpdatedAt5h,
-		UsagePercent7d:      a.UsagePercent7d,
-		UsagePercent7dValid: a.UsagePercent7dValid,
-		Reset7dAt:           a.Reset7dAt,
-		UsageUpdatedAt:      a.UsageUpdatedAt,
-		UsageFrameLastAt:    a.usageFrameLastAt,
-		UsageFrameLastKind:  a.usageFrameLastKind,
+		CooldownUntil:          a.CooldownUtil,
+		Window7dSeconds:        a.Window7dSeconds,
+		UsagePercentSpark:      a.UsagePercentSpark,
+		UsagePercentSparkValid: a.UsagePercentSparkValid,
+		ResetSparkAt:           a.ResetSparkAt,
+		UsageUpdatedAtSpark:    a.UsageUpdatedAtSpark,
+		QuotaPauseWindow:       a.quotaAutoPauseWindowLocked(now),
+		Status:                 a.runtimeStatusLocked(now),
+		UsingCredits:           a.usingCreditsLocked(now),
+		PlanType:               a.PlanType,
+		CreditsValid:           a.CreditsValid,
+		Credits:                a.creditSnapshotLocked(),
+		UsagePercent5h:         a.UsagePercent5h,
+		UsagePercent5hValid:    a.UsagePercent5hValid,
+		Reset5hAt:              a.Reset5hAt,
+		UsageUpdatedAt5h:       a.UsageUpdatedAt5h,
+		UsagePercent7d:         a.UsagePercent7d,
+		UsagePercent7dValid:    a.UsagePercent7dValid,
+		Reset7dAt:              a.Reset7dAt,
+		UsageUpdatedAt:         a.UsageUpdatedAt,
+		UsageFrameLastAt:       a.usageFrameLastAt,
+		UsageFrameLastKind:     a.usageFrameLastKind,
 	}
 }
 
@@ -3762,8 +3815,8 @@ func (a *Account) NeedsUsageProbe(maxAge time.Duration) bool {
 	if a.isRelayStyleLocked() && !a.isClaudeOAuthLocked() {
 		return false // wham 探针是 ChatGPT 专属；中转/Grok 账号没有该端点
 	}
-	if a.Status == StatusCooldown && a.CooldownReason == "unauthorized" && (a.CooldownUtil.IsZero() || now.Before(a.CooldownUtil)) {
-		return false // token 失效，wham 也会 401，探针无意义
+	if a.hasCodexAuthorizationCooldownLocked() || (a.Status == StatusCooldown && a.CooldownReason == "unauthorized" && (a.CooldownUtil.IsZero() || now.Before(a.CooldownUtil))) {
+		return false // A native Codex 401 is verified by the dedicated recovery probe.
 	}
 	// Claude uses the native Messages endpoint rather than WHAM and may legally
 	// omit both unified quota windows. In that case the shared 7d validity bits
@@ -3919,7 +3972,14 @@ func (a *Account) NeedsRecoveryProbe(minInterval time.Duration) bool {
 	if a.isRelayStyleLocked() {
 		return false // 恢复探测走 ChatGPT 探针；中转/Grok 账号不适用
 	}
-	if a.RefreshToken == "" {
+	if a.isNativeCodexBearerLocked() && a.Status == StatusError {
+		return false
+	}
+	if a.hasCodexAuthorizationCooldownLocked() {
+		if !a.hasUsableCodexProbeTokenLocked(time.Now()) && strings.TrimSpace(a.RefreshToken) == "" {
+			return false
+		}
+	} else if a.RefreshToken == "" {
 		return false
 	}
 	if a.PermanentRefreshFailures >= permanentRefreshFailureTerminalLimit {
@@ -4017,6 +4077,7 @@ type Store struct {
 	usageProbe                         func(context.Context, *Account) error
 	claudeTokenRefresh                 func(context.Context, string, string) (*ClaudeTokenData, error)
 	usageProbeCompletion               func()
+	codexModelRefreshHook              func(*Account)
 	usageProbeBatch                    atomic.Bool
 	antigravityCatalogBatch            atomic.Bool
 	recoveryProbeBatch                 atomic.Bool
@@ -4027,6 +4088,7 @@ type Store struct {
 	autoCleanExpired                   atomic.Bool
 	lazyMode                           atomic.Bool
 	codexOAuthKeepalive                atomic.Bool
+	claudeOAuthKeepalive               atomic.Bool
 	autoCleanupBatch                   atomic.Bool
 	maxRetries                         atomic.Int64 // 请求失败最大重试次数（换号重试）
 	maxRateLimitRetries                atomic.Int64 // 429 最大换号重试次数
@@ -4107,6 +4169,7 @@ type Store struct {
 	codexWSStatelessSlots           atomic.Int64 // 每账号空白上游 WS 槽位预算，默认 8
 	codexWSDownstreamKeepaliveSlots atomic.Int64
 	overflowAutoCompactEnabled      atomic.Bool // 上下文超窗自动摘要重试（实验性，默认关闭，issue #415）
+	disableChatCompletions          atomic.Bool // 全局禁用 /v1/chat/completions 端点（默认关闭，issue #807）
 	compactViaResponsesEnabled      atomic.Bool // /v1/responses/compact 改写为 /responses body-signal 压缩，默认关闭
 	firstTokenExcludesWsAcquire     atomic.Bool // 落库 first_token_ms 扣除 WS 取连耗时，默认关闭
 
@@ -4136,6 +4199,8 @@ type Store struct {
 	allowRemoteMigration          atomic.Bool  // 是否允许远程迁移拉取账号
 	modelMapping                  atomic.Value // 模型映射 JSON 字符串
 	codexModelMapping             atomic.Value // Codex 模型映射 JSON 字符串
+	codexPlanModels               codexPlanModelPolicy
+	codexModelAutoSyncMode        atomic.Value // string, off/free/all
 	payloadRules                  atomic.Value // Payload 请求体重写规则 JSON 字符串
 	reasoningEffortModels         atomic.Value // 带思考强度的模型别名 JSON 数组
 	schedulerMode                 atomic.Value // string: "round_robin" / "remaining_quota" / "fill_first" / "reset_5h_first"
@@ -4634,7 +4699,6 @@ func (s *Store) WithModelCooldownFilterContext(ctx context.Context, model string
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := normalizeModelCooldownKey(model)
 	return func(acc *Account) bool {
 		if acc == nil || ctx.Err() != nil {
 			return false
@@ -4642,15 +4706,21 @@ func (s *Store) WithModelCooldownFilterContext(ctx context.Context, model string
 		if filter != nil && !filter(acc) {
 			return false
 		}
-		if ctx.Err() != nil {
-			return false
-		}
-		if s == nil || key == "" {
-			return true
-		}
-		blocked := s.accountHasCachedModelCooldownContext(ctx, acc, key)
-		return ctx.Err() == nil && !blocked
+		return s.ModelCooldownAllowsContext(ctx, acc, model)
 	}
+}
+
+// ModelCooldownAllowsContext checks the actual upstream model when its name
+// becomes known only after resolving a candidate account's mapping.
+func (s *Store) ModelCooldownAllowsContext(ctx context.Context, acc *Account, model string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if acc == nil || ctx.Err() != nil {
+		return false
+	}
+	blocked := s != nil && s.accountHasCachedModelCooldownContext(ctx, acc, model)
+	return ctx.Err() == nil && !blocked
 }
 
 // WithAntigravityCooldownFilterContext 是 Antigravity 渠道的跨实例模型冷却过滤。
@@ -4867,6 +4937,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	s.autoCleanExpired.Store(settings.AutoCleanExpired)
 	s.lazyMode.Store(settings.LazyMode)
 	s.codexOAuthKeepalive.Store(settings.CodexOAuthKeepaliveEnabled)
+	s.claudeOAuthKeepalive.Store(settings.ClaudeOAuthKeepaliveEnabled)
 	retries := int64(settings.MaxRetries)
 	if retries <= 0 {
 		retries = 2 // 默认重试 2 次
@@ -4894,6 +4965,8 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	if settings.CodexModelMapping != "" {
 		s.codexModelMapping.Store(settings.CodexModelMapping)
 	}
+	s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+	s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
 	if settings.PayloadRules != "" {
 		s.payloadRules.Store(settings.PayloadRules)
 	}
@@ -4939,6 +5012,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	s.codexWSStatelessSlots.Store(int64(database.NormalizeCodexWSStatelessSlots(settings.CodexWSStatelessSlots)))
 	s.SetCodexWSDownstreamKeepaliveSlots(settings.CodexWSDownstreamKeepaliveSlots)
 	s.overflowAutoCompactEnabled.Store(settings.OverflowAutoCompactEnabled)
+	s.disableChatCompletions.Store(settings.DisableChatCompletions)
 	s.compactViaResponsesEnabled.Store(settings.CompactViaResponsesEnabled)
 	s.codexPreflightSSEPassthroughEnabled.Store(settings.CodexPreflightSSEPassthroughEnabled)
 	s.firstTokenExcludesWsAcquire.Store(settings.FirstTokenExcludesWsAcquire)
@@ -5296,6 +5370,22 @@ func (s *Store) OverflowAutoCompactEnabled() bool {
 		return false
 	}
 	return s.overflowAutoCompactEnabled.Load()
+}
+
+// SetDisableChatCompletions 设置是否全局禁用 /v1/chat/completions 端点。
+func (s *Store) SetDisableChatCompletions(disabled bool) {
+	if s == nil {
+		return
+	}
+	s.disableChatCompletions.Store(disabled)
+}
+
+// DisableChatCompletions 返回是否全局禁用 /v1/chat/completions 端点。
+func (s *Store) DisableChatCompletions() bool {
+	if s == nil {
+		return false
+	}
+	return s.disableChatCompletions.Load()
 }
 
 // SetCompactViaResponsesEnabled 设置是否把 /v1/responses/compact 改写为 /responses body-signal 压缩。
@@ -6042,6 +6132,16 @@ func (s *Store) Init(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("读取调度 outbox 水位失败: %w", err)
 		}
+		// Other replicas may have changed the rules after NewStore received
+		// its settings and before this watermark. Later updates arrive via outbox.
+		settings, err := s.db.GetSchedulerRuntimeSettings(ctx)
+		if err != nil {
+			return fmt.Errorf("读取 Codex 套餐模型设置失败: %w", err)
+		}
+		if settings != nil {
+			s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+			s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
+		}
 	}
 	// 1. 从数据库加载账号到内存
 	if err := s.loadFromDB(ctx); err != nil {
@@ -6207,8 +6307,10 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 	upstreamType := row.GetCredential("upstream_type")
 	baseURL := row.GetCredential("base_url")
 	apiKey := row.GetCredential("api_key")
-	models := normalizeModelList(row.GetCredentialStringSlice("models"))
+	modelState := row.CodexModelState()
+	models := normalizeModelList(modelState.Models)
 	modelMapping := strings.TrimSpace(row.GetCredential("model_mapping"))
+	responsesIdentityMode := NormalizeResponsesIdentityMode(row.GetCredential(ResponsesIdentityModeCredentialKey))
 	codexClientMetadataMode := NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
 	codexPassthroughMode := NormalizeCodexPassthroughMode(row.GetCredential("codex_passthrough_mode"))
 	codexFingerprintMode := NormalizeCodexFingerprintMode(row.GetCredential(CodexFingerprintModeCredentialKey))
@@ -6229,17 +6331,19 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 	isGrokAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamGrok) && (strings.TrimSpace(apiKey) != "" || rt != "" || at != "")
 	isAntigravityAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamAntigravity) && (strings.TrimSpace(apiKey) != "" || rt != "" || at != "")
 	isKiroAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamKiro) && (strings.TrimSpace(apiKey) != "" || rt != "" || at != "")
+	isOpenCodeAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamOpenCode) && strings.TrimSpace(apiKey) != ""
 	// Agent Identity：无 AT/RT，凭 agent_private_key 动态签名，不能被下面的空凭据 guard 拒绝。
 	isAgentIdentityAccount := strings.EqualFold(strings.TrimSpace(row.GetCredential("auth_mode")), CodexAuthModeAgentIdentity) &&
 		strings.TrimSpace(row.GetCredential("agent_runtime_id")) != "" &&
 		strings.TrimSpace(row.GetCredential("agent_private_key")) != ""
-	if rt == "" && st == "" && at == "" && !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isKiroAccount && !isAgentIdentityAccount {
+	if rt == "" && st == "" && at == "" && !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isKiroAccount && !isOpenCodeAccount && !isAgentIdentityAccount {
 		log.Printf("[账号 %d] 缺少 refresh_token、session_token 和 access_token，跳过", row.ID)
 		return nil
 	}
 
 	account := &Account{
 		DBID:                         row.ID,
+		codexPlanModels:              &s.codexPlanModels,
 		CredentialGeneration:         row.CredentialGeneration,
 		CredentialFamilyID:           row.CredentialFamilyID,
 		RefreshToken:                 rt,
@@ -6253,7 +6357,11 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		BaseURL:                      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		APIKey:                       strings.TrimSpace(apiKey),
 		Models:                       models,
+		codexModelsSource:            modelState.Source,
+		codexModelsRevision:          modelState.Revision,
 		ModelMapping:                 modelMapping,
+		ResponsesIdentityMode:        responsesIdentityMode,
+		IgnoreDefaultTier:            row.GetCredentialBool(IgnoreDefaultTierKey),
 		CodexClientMetadataMode:      codexClientMetadataMode,
 		CodexPassthroughMode:         codexPassthroughMode,
 		ResponsesUpstreamTransport:   responsesUpstreamTransport,
@@ -6276,6 +6384,11 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 				account.MarkClaudeUsageObservation(observedAt)
 			} else {
 				log.Printf("[账号 %d] 解析 claude_usage_probe_at 失败: %v", row.ID, parseErr)
+			}
+		}
+		if nextRetryRaw := strings.TrimSpace(row.GetCredential(ClaudeRefreshNextRetryAtCredentialKey)); nextRetryRaw != "" {
+			if nextRetryAt := parseOAuthCredentialExpiry(nextRetryRaw); !nextRetryAt.IsZero() {
+				account.claudeRefreshNextRetryAt = nextRetryAt
 			}
 		}
 	}
@@ -6400,6 +6513,11 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		}
 	}
 
+	// A native Codex account may already have a known plan while waiting for its first access token.
+	if !isGrokAccount && (at != "" || row.IsNativeCodexModelRow()) {
+		account.PlanType = row.GetCredential("plan_type")
+	}
+
 	// Agent Identity：填充签名凭据与身份信息（无 AT/RT，健康档直接置为 healthy）
 	if isAgentIdentityAccount {
 		account.CodexAuthMode = CodexAuthModeAgentIdentity
@@ -6408,7 +6526,6 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.AgentTaskID = strings.TrimSpace(row.GetCredential("task_id"))
 		account.AccountID = row.GetCredential("account_id")
 		account.Email = row.GetCredential("email")
-		account.PlanType = row.GetCredential("plan_type")
 		if account.PlanType == "" {
 			account.PlanType = "free"
 		}
@@ -6422,9 +6539,6 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.AccessToken = at
 		account.AccountID = row.GetCredential("account_id")
 		account.Email = row.GetCredential("email")
-		if !isGrokAccount {
-			account.PlanType = row.GetCredential("plan_type")
-		}
 		if account.Status != StatusError {
 			account.HealthTier = HealthTierHealthy
 		}
@@ -6444,17 +6558,26 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 	if isKiroAccount {
 		account.applyKiroRowLocked(row)
 	}
+	if isOpenCodeAccount {
+		account.applyOpenCodeRowLocked(row)
+	}
 	if subExp := row.GetCredential("subscription_expires_at"); subExp != "" {
 		if parsed, err := time.Parse(time.RFC3339, subExp); err == nil {
 			account.SubscriptionExpiresAt = parsed
 		}
 	}
 	account.subscriptionMeta = SubscriptionMetaFromCredentials(row.GetCredential)
-	if row.CooldownUntil.Valid {
-		if time.Now().Before(row.CooldownUntil.Time) {
+	nativeCodex := account.isNativeCodexBearerLocked()
+	if row.CooldownUntil.Valid && (!nativeCodex || account.Status != StatusError) {
+		// An expired native Codex 401 permits verification, not dispatch.
+		keepUnauthorized := nativeCodex && row.CooldownReason == "unauthorized"
+		if keepUnauthorized || time.Now().Before(row.CooldownUntil.Time) {
 			account.SetCooldownUntil(row.CooldownUntil.Time, row.CooldownReason)
+			if keepUnauthorized {
+				account.ErrorMsg = row.ErrorMessage
+			}
 		} else if row.CooldownReason != "" {
-			if err := s.db.ClearCooldown(ctx, row.ID); err != nil {
+			if _, err := s.db.ClearCooldownIfReasonAndUntil(ctx, row.ID, row.CooldownReason, row.CooldownUntil.Time); err != nil {
 				log.Printf("[账号 %d] 清理过期冷却状态失败: %v", row.ID, err)
 			}
 		}
@@ -6622,6 +6745,8 @@ func openAIResponsesRuntimeConfigDiffers(acc *Account, row *database.AccountRow)
 		strings.TrimSpace(acc.APIKey) != strings.TrimSpace(row.GetCredential("api_key")) ||
 		!stringSliceEqual(acc.Models, normalizeModelList(row.GetCredentialStringSlice("models"))) ||
 		strings.TrimSpace(acc.ModelMapping) != strings.TrimSpace(row.GetCredential("model_mapping")) ||
+		acc.IgnoreDefaultTier != row.GetCredentialBool(IgnoreDefaultTierKey) ||
+		NormalizeResponsesIdentityMode(acc.ResponsesIdentityMode) != NormalizeResponsesIdentityMode(row.GetCredential(ResponsesIdentityModeCredentialKey)) ||
 		NormalizeCodexClientMetadataMode(acc.CodexClientMetadataMode) != NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode")) ||
 		NormalizeOpenAIResponsesUpstreamTransport(acc.ResponsesUpstreamTransport) != NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(OpenAIResponsesUpstreamTransportCredentialKey)) ||
 		strings.TrimSpace(acc.ProxyURL) != strings.TrimSpace(row.ProxyURL) ||
@@ -6881,7 +7006,7 @@ func (s *Store) StartBackgroundRefresh() {
 				catalogTimer.Reset(antigravityCatalogRefreshInterval)
 			case <-refreshTimer.C:
 				if s.GetLazyMode() {
-					if s.GetCodexOAuthKeepalive() {
+					if s.GetCodexOAuthKeepalive() || s.GetClaudeOAuthKeepalive() {
 						s.parallelRefreshAll(backgroundCtx)
 					}
 					s.TriggerUsageProbeAsync()
@@ -9856,6 +9981,7 @@ func (s *Store) AddAccounts(accounts []*Account) {
 		}
 		acc.mu.Lock()
 		acc.grokRuntimeSink = s
+		acc.codexPlanModels = &s.codexPlanModels
 		acc.recomputeEffectiveIgnoreUsageLimitStatus(ignoreUsageLimit)
 		acc.recomputeEffectiveGroupBaseConcurrency(s)
 		acc.recomputeSchedulerLocked(maxConcurrency)
@@ -10241,14 +10367,14 @@ func (s *Store) GetAPIKeyAllowedGroups(apiKeyID int64) []int64 {
 	return cloneInt64Slice(s.apiKeyAllowedGroups[apiKeyID])
 }
 
-// SetAPIKeyUpstreamChannel 设置某 API Key 的上游渠道限定（codex/grok/antigravity/claude，空=不限）。
+// SetAPIKeyUpstreamChannel 设置某 API Key 的上游渠道限定（codex/grok/antigravity/claude/kiro/opencode，空=不限）。
 // 仅在取值真正变化时重建调度器。
 func (s *Store) SetAPIKeyUpstreamChannel(apiKeyID int64, channel string) {
 	if apiKeyID <= 0 {
 		return
 	}
 	channel = strings.ToLower(strings.TrimSpace(channel))
-	if channel != database.UpstreamChannelCodex && channel != database.UpstreamChannelGrok && channel != database.UpstreamChannelAntigravity && channel != database.UpstreamChannelClaude {
+	if !database.IsValidUpstreamChannel(channel) {
 		channel = ""
 	}
 	s.apiKeyGroupsMu.Lock()
@@ -10357,7 +10483,7 @@ func apiKeyAllowsAccountConstraints(acc *Account, allowedGroups, noAffinityGroup
 			return false
 		}
 	case database.UpstreamChannelCodex:
-		if acc.IsGrokAPI() || acc.IsAntigravityAPI() || acc.IsClaudeOAuth() || acc.IsKiro() {
+		if acc.IsGrokAPI() || acc.IsAntigravityAPI() || acc.IsClaudeOAuth() || acc.IsKiro() || acc.IsOpenCode() {
 			return false
 		}
 	case database.UpstreamChannelAntigravity:
@@ -10370,6 +10496,10 @@ func apiKeyAllowsAccountConstraints(acc *Account, allowedGroups, noAffinityGroup
 		}
 	case database.UpstreamChannelKiro:
 		if !acc.IsKiro() {
+			return false
+		}
+	case database.UpstreamChannelOpenCode:
+		if !acc.IsOpenCode() {
 			return false
 		}
 	}
@@ -10548,6 +10678,9 @@ func (s *Store) applyOpenAIResponsesConfig(ctx context.Context, row *database.Ac
 		((loadedPersistedConfig || effectiveAPIKey != "") && effectiveAPIKey != strings.TrimSpace(acc.APIKey)) ||
 		(credentialGeneration > 0 && credentialGeneration != acc.CredentialGeneration)
 	acc.UpstreamType = UpstreamOpenAIResponses
+	if normalizedBaseURL != strings.TrimRight(strings.TrimSpace(acc.BaseURL), "/") {
+		acc.IgnoreDefaultTier = false
+	}
 	acc.BaseURL = normalizedBaseURL
 	if loadedPersistedConfig || effectiveAPIKey != "" {
 		acc.APIKey = effectiveAPIKey
@@ -10562,6 +10695,8 @@ func (s *Store) applyOpenAIResponsesConfig(ctx context.Context, row *database.Ac
 	acc.CodexClientMetadataMode = NormalizeCodexClientMetadataMode(codexClientMetadataMode)
 	acc.CodexPassthroughMode = NormalizeCodexPassthroughMode(codexPassthroughMode)
 	if loadedPersistedConfig {
+		acc.ResponsesIdentityMode = NormalizeResponsesIdentityMode(row.GetCredential(ResponsesIdentityModeCredentialKey))
+		acc.IgnoreDefaultTier = row.GetCredentialBool(IgnoreDefaultTierKey)
 		acc.ResponsesUpstreamTransport = NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(OpenAIResponsesUpstreamTransportCredentialKey))
 	}
 	acc.ProxyURL = strings.TrimSpace(proxyURL)
@@ -10613,7 +10748,7 @@ func NormalizeAccountModels(values []string) []string {
 	return normalizeModelList(values)
 }
 
-// ApplyAccountModels 更新运行时账号的支持模型白名单（空列表 = 清空白名单，放行全部模型）。
+// ApplyAccountModels updates the account override. An empty list restores the Codex plan default.
 func (s *Store) ApplyAccountModels(dbID int64, models []string) bool {
 	acc := s.FindByID(dbID)
 	if acc == nil {
@@ -10622,6 +10757,7 @@ func (s *Store) ApplyAccountModels(dbID int64, models []string) bool {
 	acc.mu.Lock()
 	acc.Models = normalizeModelList(models)
 	acc.mu.Unlock()
+	s.notifySchedulerAvailability()
 	return true
 }
 
@@ -11302,6 +11438,8 @@ func (s *Store) ClearCooldown(acc *Account) {
 	acc.CooldownReason = ""
 	// 人工清理即重新给自愈机会:重置死 RT 判定,恢复探测资格随之恢复。
 	acc.PermanentRefreshFailures = 0
+	acc.claudeRefreshFailures = 0
+	acc.claudeRefreshNextRetryAt = time.Time{}
 	acc.transientRateLimitBackoff = 0
 	acc.transientRateLimitUntil = time.Time{}
 	if acc.transientRateLimitTimer != nil {
@@ -12400,6 +12538,13 @@ func (s *Store) parallelRecoveryProbe(ctx context.Context) {
 
 			probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
+			account.mu.RLock()
+			codex401 := account.hasCodexAuthorizationCooldownLocked()
+			account.mu.RUnlock()
+			if codex401 {
+				s.probeCodexAuthorization(probeCtx, account, probeFn)
+				return
+			}
 
 			if account.NeedsRefresh() {
 				if err := s.refreshAccount(probeCtx, account); err != nil {
@@ -12410,16 +12555,19 @@ func (s *Store) parallelRecoveryProbe(ctx context.Context) {
 			if err := probeFn(probeCtx, account); err != nil {
 				log.Printf("[账号 %d] 恢复探测失败: %v", account.DBID, err)
 			} else {
+				account.mu.Lock()
+				// A 401 observed during a legacy probe still needs dedicated evidence.
+				if account.hasCodexAuthorizationCooldownLocked() {
+					account.mu.Unlock()
+					return
+				}
 				// 用量已耗尽的账号不重置状态
-				account.mu.RLock()
-				exhausted := account.usageExhaustedLocked()
-				account.mu.RUnlock()
-				if exhausted {
+				if account.usageExhaustedLocked() {
+					account.mu.Unlock()
 					log.Printf("[账号 %d] 恢复探测成功但用量已耗尽，保持当前状态", account.DBID)
 				} else {
 					// 探测成功：将账号从 banned 升级到 warm，给予重新调度的机会
 					atomic.StoreInt32(&account.Disabled, 0) // 清除原子禁用标志
-					account.mu.Lock()
 					if account.HealthTier == HealthTierBanned {
 						account.HealthTier = HealthTierWarm
 						account.SchedulerScore = 80
@@ -12604,8 +12752,11 @@ func (s *Store) parallelRefreshAll(ctx context.Context) {
 	sem := make(chan struct{}, 10)
 	var wg sync.WaitGroup
 
+	lazyMode := s.GetLazyMode()
+	codexKeepalive := !lazyMode || s.GetCodexOAuthKeepalive()
+	claudeKeepalive := !lazyMode || s.GetClaudeOAuthKeepalive()
 	for i, acc := range accounts {
-		if !s.shouldBackgroundRefresh(acc, s.GetLazyMode()) {
+		if !s.shouldBackgroundRefreshForPolicy(acc, lazyMode, codexKeepalive, claudeKeepalive) {
 			continue
 		}
 
@@ -12659,6 +12810,9 @@ func (s *Store) refreshAccountWithOptions(ctx context.Context, acc *Account, for
 	if acc.IsKiro() {
 		return s.refreshKiroAccount(ctx, acc, forceRefresh)
 	}
+	if acc.IsOpenCode() {
+		return nil
+	}
 	return s.refreshCodexAccount(ctx, acc, forceRefresh)
 }
 
@@ -12687,9 +12841,12 @@ func antigravityRefreshModels(result AntigravitySyncResult) []string {
 func AntigravityDiscoveredModels(quota AntigravityQuotaSnapshot) []string {
 	internal := make(map[string]bool)
 	for _, id := range quota.InternalModelIDs {
-		internal[strings.ToLower(id)] = true
+		internal[strings.ToLower(strings.TrimSpace(id))] = true
 	}
 	models := append([]string(nil), quota.CatalogModelIDs...)
+	for _, model := range quota.CatalogModels {
+		models = append(models, model.ModelID)
+	}
 	for _, model := range quota.Models {
 		if id := strings.TrimSpace(model.ModelID); id != "" {
 			models = append(models, id)
@@ -12697,7 +12854,7 @@ func AntigravityDiscoveredModels(quota AntigravityQuotaSnapshot) []string {
 	}
 	visible := models[:0]
 	for _, id := range models {
-		if !internal[strings.ToLower(id)] {
+		if !internal[strings.ToLower(strings.TrimSpace(id))] {
 			visible = append(visible, id)
 		}
 	}

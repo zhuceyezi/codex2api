@@ -180,18 +180,27 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 			reasoning_tokens INTEGER DEFAULT 0,
 			first_token_ms INTEGER DEFAULT 0,
 			ws_acquire_ms INTEGER DEFAULT 0,
+			upstream_connect_ms INTEGER DEFAULT 0,
+			upstream_sent_ms INTEGER DEFAULT 0,
+			upstream_header_ms INTEGER DEFAULT 0,
+			upstream_first_token_ms INTEGER DEFAULT 0,
 			reasoning_effort TEXT DEFAULT '',
 			effective_reasoning_effort TEXT DEFAULT '',
 			effective_model TEXT DEFAULT '',
 			daybreak_program TEXT NOT NULL DEFAULT '',
 			upstream_response_model TEXT,
 			upstream_model_mismatch INTEGER,
+			image_sent_model TEXT,
+			image_driver_model TEXT,
+			image_reported_model TEXT,
+			imagegen_request_id TEXT,
 			inbound_endpoint TEXT DEFAULT '',
 			upstream_endpoint TEXT DEFAULT '',
 				stream INTEGER DEFAULT 0,
 				compact INTEGER DEFAULT 0,
 				has_compaction_history INTEGER DEFAULT 0,
 				tool_call INTEGER NOT NULL DEFAULT 0,
+				codex_subscription INTEGER NOT NULL DEFAULT 0,
 				ultra INTEGER DEFAULT 0,
 				via_websocket INTEGER DEFAULT 0,
 				cached_tokens INTEGER DEFAULT 0,
@@ -332,6 +341,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 				codex_min_cli_version TEXT DEFAULT '0.170.0',
 				codex_user_agent_config TEXT DEFAULT '{}',
 				codex_images_main_model TEXT DEFAULT '',
+				codex_images_native_enabled INTEGER NOT NULL DEFAULT 0,
 				usage_log_mode TEXT DEFAULT 'full',
 				usage_log_batch_size INTEGER DEFAULT 200,
 				usage_log_flush_interval_seconds INTEGER DEFAULT 5,
@@ -376,6 +386,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 					codex_overload_pause_minutes INTEGER DEFAULT 30,
 					codex_overload_window_minutes INTEGER DEFAULT 5,
 					overflow_auto_compact_enabled INTEGER DEFAULT 0,
+					disable_chat_completions INTEGER DEFAULT 0,
 					compact_via_responses_enabled INTEGER DEFAULT 0,
 					codex_preflight_sse_passthrough_enabled INTEGER DEFAULT 0,
 					first_token_excludes_ws_acquire INTEGER DEFAULT 0,
@@ -396,6 +407,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 					ignore_usage_limit_status INTEGER DEFAULT 0,
 					auto_reset_credits_enabled INTEGER DEFAULT 0,
 					auto_reset_credits_on_exhaustion_enabled INTEGER DEFAULT 0,
+					auto_reset_credits_on_5h_exhaustion_enabled INTEGER DEFAULT 0,
 					auto_reset_credits_before_expiry_min INTEGER DEFAULT 60,
 					auto_activate_5h_window_enabled INTEGER DEFAULT 0,
 					utls_shutdown_timeout_minutes INTEGER DEFAULT 30,
@@ -580,12 +592,20 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"usage_logs", "reasoning_tokens", "INTEGER DEFAULT 0"},
 		{"usage_logs", "first_token_ms", "INTEGER DEFAULT 0"},
 		{"usage_logs", "ws_acquire_ms", "INTEGER DEFAULT 0"},
+		{"usage_logs", "upstream_connect_ms", "INTEGER DEFAULT 0"},
+		{"usage_logs", "upstream_sent_ms", "INTEGER DEFAULT 0"},
+		{"usage_logs", "upstream_header_ms", "INTEGER DEFAULT 0"},
+		{"usage_logs", "upstream_first_token_ms", "INTEGER DEFAULT 0"},
 		{"usage_logs", "reasoning_effort", "TEXT DEFAULT ''"},
 		{"usage_logs", "effective_reasoning_effort", "TEXT DEFAULT ''"},
 		{"usage_logs", "effective_model", "TEXT DEFAULT ''"},
 		{"usage_logs", "daybreak_program", "TEXT NOT NULL DEFAULT ''"},
 		{"usage_logs", "upstream_response_model", "TEXT"},
 		{"usage_logs", "upstream_model_mismatch", "INTEGER"},
+		{"usage_logs", "image_sent_model", "TEXT"},
+		{"usage_logs", "image_driver_model", "TEXT"},
+		{"usage_logs", "image_reported_model", "TEXT"},
+		{"usage_logs", "imagegen_request_id", "TEXT"},
 		{"usage_logs", "inbound_endpoint", "TEXT DEFAULT ''"},
 		{"usage_logs", "upstream_endpoint", "TEXT DEFAULT ''"},
 		{"usage_logs", "stream", "INTEGER DEFAULT 0"},
@@ -593,6 +613,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"usage_logs", "compact", "INTEGER DEFAULT 0"},
 		{"usage_logs", "has_compaction_history", "INTEGER DEFAULT 0"},
 		{"usage_logs", "tool_call", "INTEGER NOT NULL DEFAULT 0"},
+		{"usage_logs", "codex_subscription", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_logs", "ultra", "INTEGER DEFAULT 0"},
 		{"usage_logs", "cached_tokens", "INTEGER DEFAULT 0"},
 		{"usage_logs", "image_input_tokens", "INTEGER DEFAULT 0"},
@@ -686,6 +707,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"system_settings", "auto_clean_expired", "INTEGER DEFAULT 0"},
 		{"system_settings", "lazy_mode", "INTEGER DEFAULT 0"},
 		{"system_settings", "codex_oauth_keepalive_enabled", "INTEGER DEFAULT 0"},
+		{"system_settings", "claude_oauth_keepalive_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "proxy_pool_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "fast_scheduler_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "scheduler_engine", "TEXT DEFAULT ''"},
@@ -714,6 +736,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"system_settings", "codex_overload_pause_minutes", "INTEGER DEFAULT 30"},
 		{"system_settings", "codex_overload_window_minutes", "INTEGER DEFAULT 5"},
 		{"system_settings", "overflow_auto_compact_enabled", "INTEGER DEFAULT 0"},
+		{"system_settings", "disable_chat_completions", "INTEGER DEFAULT 0"},
 		{"system_settings", "compact_via_responses_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "codex_preflight_sse_passthrough_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "first_token_excludes_ws_acquire", "INTEGER DEFAULT 0"},
@@ -733,6 +756,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"system_settings", "ignore_usage_limit_status", "INTEGER DEFAULT 0"},
 		{"system_settings", "auto_reset_credits_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "auto_reset_credits_on_exhaustion_enabled", "INTEGER DEFAULT 0"},
+		{"system_settings", "auto_reset_credits_on_5h_exhaustion_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "auto_reset_credits_before_expiry_min", "INTEGER DEFAULT 60"},
 		{"system_settings", "auto_activate_5h_window_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "utls_shutdown_timeout_minutes", "INTEGER DEFAULT 30"},
@@ -760,7 +784,10 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"system_settings", "allow_remote_migration", "INTEGER DEFAULT 0"},
 		{"system_settings", "model_mapping", "TEXT DEFAULT '{}'"},
 		{"system_settings", "codex_model_mapping", "TEXT DEFAULT '{}'"},
+		{"system_settings", "codex_plan_model_allowlists", "TEXT NOT NULL DEFAULT '{}'"},
+		{"system_settings", "codex_model_auto_sync_mode", "TEXT NOT NULL DEFAULT 'off'"},
 		{"system_settings", "payload_rules", "TEXT DEFAULT '{}'"},
+		{"system_settings", "upstream_header_overrides", "TEXT NOT NULL DEFAULT '{}'"},
 		{"system_settings", "reasoning_effort_models", "TEXT DEFAULT '[]'"},
 		{"system_settings", "resin_url", "TEXT DEFAULT ''"},
 		{"system_settings", "resin_platform_name", "TEXT DEFAULT ''"},
@@ -804,12 +831,14 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"system_settings", "codex_min_cli_version", "TEXT DEFAULT '0.170.0'"},
 		{"system_settings", "codex_user_agent_config", "TEXT DEFAULT '{}'"},
 		{"system_settings", "codex_images_main_model", "TEXT DEFAULT ''"},
+		{"system_settings", "codex_images_native_enabled", "INTEGER NOT NULL DEFAULT 0"},
 		{"system_settings", "usage_log_mode", "TEXT DEFAULT 'full'"},
 		{"system_settings", "usage_log_batch_size", "INTEGER DEFAULT 200"},
 		{"system_settings", "usage_log_flush_interval_seconds", "INTEGER DEFAULT 5"},
 		{"system_settings", "stream_flush_policy", "TEXT DEFAULT 'immediate'"},
 		{"system_settings", "stream_flush_interval_ms", "INTEGER DEFAULT 20"},
 		{"system_settings", "first_token_mode", "TEXT DEFAULT 'loose'"},
+		{"system_settings", "persistent_settings", "TEXT DEFAULT '{}'"},
 		{"system_settings", "first_token_timeout_seconds", "INTEGER DEFAULT 0"},
 		{"system_settings", "billing_tier_policy", "TEXT DEFAULT 'actual'"},
 		{"system_settings", "image_storage_config", "TEXT DEFAULT '{}'"},
@@ -1008,30 +1037,21 @@ func (db *DB) loadTrafficSecondsSQLite(ctx context.Context, since time.Time, buc
 	return rows.Err()
 }
 
-func (db *DB) getChartAggregationSQLite(ctx context.Context, start, end time.Time, bucketMinutes int, channel string) (*ChartAggregation, error) {
+func (db *DB) getChartAggregationSQLite(ctx context.Context, start, end time.Time, bucketMinutes int, channel string, dim UsageLogFilter) (*ChartAggregation, error) {
 	startArg, endArg := db.timeRangeArgs(start, end)
-	if bucketMinutes < 1 {
-		bucketMinutes = 5
-	}
+	where, args := usageStatsFilterWhere(usageChartWhere, []interface{}{startArg, endArg, bucketMinutes}, channel, dim)
 	query := `
 		SELECT
 			datetime((CAST(strftime('%s', created_at) AS INTEGER) / ($3 * 60)) * ($3 * 60), 'unixepoch') AS bucket,
 			COUNT(*), COALESCE(AVG(duration_ms), 0),
+			COALESCE(AVG(CASE WHEN first_token_ms > 0 THEN first_token_ms END), 0),
 			COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
 			COALESCE(SUM(reasoning_tokens), 0), COALESCE(SUM(cached_tokens), 0),
 			COALESCE(SUM(CASE WHEN status_code >= 400 AND status_code < 500 THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END), 0)
-		FROM usage_logs
-		WHERE created_at >= $1 AND created_at < $2
-		  AND status_code <> 499
-		  AND TRIM(COALESCE(internal_reason, '')) = ''
-	`
-	args := []interface{}{startArg, endArg, bucketMinutes}
-	if channel != "" {
-		query += " AND channel = $4"
-		args = append(args, channel)
-	}
-	query += " GROUP BY 1 ORDER BY 1"
+			COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(user_billed), 0), COALESCE(SUM(account_billed), 0)
+		FROM usage_logs u WHERE ` + where + `
+		GROUP BY 1 ORDER BY 1`
 	rows, err := db.conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1041,8 +1061,11 @@ func (db *DB) getChartAggregationSQLite(ctx context.Context, start, end time.Tim
 	result := &ChartAggregation{}
 	for rows.Next() {
 		var point ChartTimelinePoint
-		if err := rows.Scan(&point.Bucket, &point.Requests, &point.AvgLatency, &point.InputTokens,
-			&point.OutputTokens, &point.ReasoningTokens, &point.CachedTokens, &point.Errors4xx, &point.Errors5xx); err != nil {
+		if err := rows.Scan(
+			&point.Bucket, &point.Requests, &point.AvgLatency, &point.AvgFirstTokenMs,
+			&point.InputTokens, &point.OutputTokens, &point.ReasoningTokens, &point.CachedTokens,
+			&point.Errors4xx, &point.Errors5xx, &point.UserBilled, &point.AccountBilled,
+		); err != nil {
 			return nil, err
 		}
 		point.Bucket = strings.Replace(point.Bucket, " ", "T", 1) + "Z"
@@ -1056,15 +1079,17 @@ func (db *DB) getChartAggregationSQLite(ctx context.Context, start, end time.Tim
 		result.Timeline = []ChartTimelinePoint{}
 	}
 
-	modelQuery := `SELECT COALESCE(NULLIF(effective_model, ''), NULLIF(model, ''), 'unknown'), COUNT(*)
-		FROM usage_logs WHERE created_at >= $1 AND created_at < $2 AND status_code <> 499
-		  AND TRIM(COALESCE(internal_reason, '')) = ''`
-	modelArgs := []interface{}{startArg, endArg}
-	if channel != "" {
-		modelQuery += " AND channel = $3"
-		modelArgs = append(modelArgs, channel)
-	}
-	modelQuery += " GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10"
+	// 排行查询没有分桶参数，筛选条件的占位符从 $3 开始。
+	modelWhere, modelArgs := usageStatsFilterWhere(usageChartWhere, []interface{}{startArg, endArg}, channel, dim)
+	modelQuery := `SELECT
+		COALESCE(NULLIF(effective_model, ''), NULLIF(model, ''), 'unknown'),
+		COUNT(*),
+		COALESCE(SUM(input_tokens + output_tokens), 0),
+		COALESCE(SUM(CASE WHEN status_code >= 400 AND status_code < 600 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(user_billed), 0),
+		COALESCE(AVG(CASE WHEN first_token_ms > 0 THEN first_token_ms END), 0)
+		FROM usage_logs u WHERE ` + modelWhere + `
+		GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10`
 	modelRows, err := db.conn.QueryContext(ctx, modelQuery, modelArgs...)
 	if err != nil {
 		return nil, err
@@ -1072,7 +1097,7 @@ func (db *DB) getChartAggregationSQLite(ctx context.Context, start, end time.Tim
 	defer modelRows.Close()
 	for modelRows.Next() {
 		var point ChartModelPoint
-		if err := modelRows.Scan(&point.Model, &point.Requests); err != nil {
+		if err := modelRows.Scan(&point.Model, &point.Requests, &point.Tokens, &point.ErrorCount, &point.UserBilled, &point.AvgFirstTokenMs); err != nil {
 			return nil, err
 		}
 		result.Models = append(result.Models, point)
