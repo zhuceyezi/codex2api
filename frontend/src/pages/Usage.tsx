@@ -7,7 +7,7 @@ import { mediaBillingUnit, type MediaBillingUnit } from '../lib/imageBilling'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { createPortal } from 'react-dom'
-import { CartesianGrid, Cell, Dot, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip as RechartsTooltip, XAxis, YAxis } from 'recharts'
+import { CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip as RechartsTooltip, XAxis, YAxis } from 'recharts'
 import { isAstra63 } from '../lib/astra'
 import { api } from '../api'
 import { getTimeRangeISO, getBucketConfig, type TimeRangeKey } from '../lib/timeRange'
@@ -48,7 +48,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { Activity, Box, CalendarDays, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, DatabaseZap, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, RotateCcw, PlugZap, FlaskConical, GripVertical, Cloud, Upload, Wrench, TrendingUp } from 'lucide-react'
+import { Pencil, Activity, Box, CalendarDays, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, DatabaseZap, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, RotateCcw, PlugZap, FlaskConical, GripVertical, Cloud, Upload, Wrench, TrendingUp } from 'lucide-react'
 
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
@@ -637,14 +637,39 @@ function quotaPlanLabel(t: ReturnType<typeof useTranslation>['t'], quota: UsageQ
   return [plan, t('usage.modelQuotaGateway')].join(' · ')
 }
 
+function quotaSpeedName(speed: string, standard: string) {
+  return speed === 'standard' ? standard : speed.charAt(0).toUpperCase() + speed.slice(1)
+}
+
 function QuotaRateTrendPanel({ plans }: { plans: UsageQuotaPlan[] }) {
   const { t, i18n } = useTranslation()
   const [selectedPlan, setSelectedPlan] = useState('')
   const plan = plans.find((item) => item.plan === selectedPlan) ?? plans.find((item) => item.daily_rates?.length) ?? plans[0]
   const rates = plan.daily_rates ?? []
   const latest = rates[rates.length - 1]
-  const previous = rates[rates.length - 2]
-  const pointsByDay = new Map(rates.map((point) => [point.date, point]))
+  const series = new Map<string, { key: string; name: string; color: string; latest: number }>()
+  const standard = t('usage.modelQuotaSpeedStandard')
+  const pointsByDay = new Map(rates.map((point) => {
+    const values: Record<string, number> = {}
+    for (const rate of point.model_rates ?? []) {
+      if (!(rate.usd_per_percent > 0)) continue
+      const id = JSON.stringify([rate.model, rate.speed])
+      const index = series.size
+      const line = series.get(id) ?? {
+        key: `rate${index}`,
+        name: `${rate.model} · ${quotaSpeedName(rate.speed, standard)}`,
+        color: modelPieColors[index] ?? `hsl(${(index * 137) % 360} 65% 50%)`,
+        latest: 0,
+      }
+      line.latest = values[line.key] = rate.usd_per_percent
+      series.set(id, line)
+    }
+    return [point.date, { date: point.date, usd_per_percent: point.usd_per_percent, ...values }] as const
+  }))
+  const lines = Array.from(series.values())
+  if (!lines.length && latest) {
+    lines.push({ key: 'usd_per_percent', name: t('usage.modelQuotaBlended'), color: modelPieColors[0], latest: latest.usd_per_percent })
+  }
   const chartData = []
   if (latest) {
     const day = new Date(rates[0].date)
@@ -656,7 +681,6 @@ function QuotaRateTrendPanel({ plans }: { plans: UsageQuotaPlan[] }) {
     }
   }
   const money = new Intl.NumberFormat(i18n.language, { style: 'currency', currency: 'USD', maximumSignificantDigits: 5 })
-  const change = new Intl.NumberFormat(i18n.language, { style: 'percent', signDisplay: 'exceptZero', maximumFractionDigits: 2 })
   const shortDate = new Intl.DateTimeFormat(i18n.language, { month: 'numeric', day: 'numeric', timeZone: 'UTC' })
   const title = t('usage.quotaRateTrendTitle')
 
@@ -678,13 +702,14 @@ function QuotaRateTrendPanel({ plans }: { plans: UsageQuotaPlan[] }) {
       />
       <div className="min-h-[18rem] sm:min-h-[17rem]">
         {latest ? <>
-          <div className="mb-3 flex min-h-[3.25rem] flex-wrap content-start items-baseline gap-x-4 gap-y-1 text-xs text-muted-foreground sm:min-h-9">
-            <strong className="text-xl tabular-nums text-foreground">{money.format(latest.usd_per_percent)}</strong>
-            <span>{t('usage.quotaRateTrendLatest', { date: latest.date })} · {t('usage.modelQuotaSamples', { count: latest.samples })}</span>
-            {previous && <span>{t('usage.quotaRateTrendChange', {
-              date: previous.date,
-              change: change.format(latest.usd_per_percent / previous.usd_per_percent - 1),
-            })}</span>}
+          <div className="mb-3 flex flex-wrap gap-x-5 gap-y-2 text-xs">
+            {lines.map((line) => (
+              <span key={line.key} className="inline-flex items-center gap-1.5">
+                <span className="usage-model-dot" style={{ background: line.color }} />
+                {line.name}
+                <strong className="tabular-nums">{money.format(line.latest)}</strong>
+              </span>
+            ))}
           </div>
           <ResponsiveContainer width="100%" height={200}>
             <LineChart data={chartData} title={title} margin={{ top: 8, right: 18, bottom: 0, left: 0 }}>
@@ -696,32 +721,40 @@ function QuotaRateTrendPanel({ plans }: { plans: UsageQuotaPlan[] }) {
                 tick={{ fill: 'var(--color-muted-foreground)', fontSize: 11 }} tickLine={false} axisLine={false}
                 domain={[(min: number) => min * 0.95, (max: number) => max * 1.05]} />
               <RechartsTooltip
-                labelFormatter={(date, rows) => `${date} · ${t('usage.modelQuotaSamples', { count: rows[0]?.payload.samples ?? 0 })}`}
-                formatter={(value) => [money.format(Number(value)), t('usage.quotaRateTrendUnit')]}
+                formatter={(value, name) => [money.format(Number(value)), name]}
                 contentStyle={{ backgroundColor: 'var(--color-card)', border: '1px solid var(--color-border)', borderRadius: 12, fontSize: 12 }}
-                itemStyle={{ color: 'var(--color-foreground)' }}
               />
-              <Line type="linear" dataKey="usd_per_percent" stroke="var(--color-primary)" strokeWidth={2}
-                dot={({ cx, cy, payload }) => (
-                  <Dot cx={cx} cy={cy} r={3.5} className="recharts-line-dot" stroke="var(--color-primary)" strokeWidth={1.5}
-                    fill={payload.samples < 3 ? 'var(--color-card)' : 'var(--color-primary)'} />
-                )} isAnimationActive={false} />
+              {lines.map((line) => (
+                <Line key={line.key} type="linear" dataKey={line.key} name={line.name} stroke={line.color}
+                  strokeWidth={2} dot={{ r: 3 }} connectNulls isAnimationActive={false} />
+              ))}
             </LineChart>
           </ResponsiveContainer>
-          <p className="text-xs text-muted-foreground">{t('usage.quotaRateTrendSparse')}</p>
         </> : <EmptyPanel accent="blue" icon={<TrendingUp />} text={t('usage.quotaRateTrendEmpty')} />}
       </div>
     </PanelShell>
   )
 }
 
-function QuotaModelRates({ rates = [] }: { rates?: UsageQuotaModelRate[] }) {
+function QuotaModelRates({ rates = [], onRateSaved }: { rates?: UsageQuotaModelRate[]; onRateSaved: () => Promise<unknown> }) {
   const { t } = useTranslation()
-  const speedNames: Record<string, string> = {
-    standard: t('usage.modelQuotaSpeedStandard'),
-    fast: 'Fast',
-    ultrafast: 'Ultrafast',
-    flex: 'Flex',
+  const { showToast } = useToast()
+  const [draft, setDraft] = useState<{ row: UsageQuotaModelRate; value: string } | null>(null)
+  const [saving, setSaving] = useState(false)
+  const speedName = (speed: string) => quotaSpeedName(speed, t('usage.modelQuotaSpeedStandard'))
+  const save = async (value: number | null) => {
+    if (!draft || saving || (value !== null && (!Number.isFinite(value) || value <= 0))) return
+    setSaving(true)
+    try {
+      await api.setQuotaRate(draft.row.model, draft.row.speed, value)
+      setDraft(null)
+      showToast(t('usage.quotaRateSaved'), 'success')
+      await onRateSaved()
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : t('common.error'), 'error')
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
@@ -742,11 +775,16 @@ function QuotaModelRates({ rates = [] }: { rates?: UsageQuotaModelRate[] }) {
               {rates.map((rate) => (
                 <tr key={`${rate.model}:${rate.speed}`}>
                   <th scope="row">{rate.model}</th>
-                  <td>{speedNames[rate.speed] ?? rate.speed}</td>
+                  <td>{speedName(rate.speed)}</td>
                   <td title={t('usage.modelQuotaSamples', { count: rate.samples })}>
-                    {rate.provisional ? <span className="text-muted-foreground">{t('usage.modelQuotaPreliminary')} </span>
+                    {rate.manual ? <span className="text-primary">{t('usage.quotaManual')} </span>
+                      : rate.provisional ? <span className="text-muted-foreground">{t('usage.modelQuotaPreliminary')} </span>
                       : rate.samples === 0 && <span className="text-muted-foreground">{t('usage.modelQuotaBlended')} </span>}
-                    {formatCostCardValue(rate.usd_per_percent)}
+                    <button type="button" className="inline-flex items-center gap-1 text-primary hover:underline" disabled={saving}
+                      aria-label={`${t('usage.editQuotaRate')} · ${rate.model} · ${speedName(rate.speed)}`}
+                      onClick={() => setDraft({ row: rate, value: String(rate.usd_per_percent) })}>
+                      {formatCostCardValue(rate.usd_per_percent)} <Pencil size={12} />
+                    </button>
                   </td>
                 </tr>
               ))}
@@ -754,6 +792,23 @@ function QuotaModelRates({ rates = [] }: { rates?: UsageQuotaModelRate[] }) {
           </table>
         ) : <p>{t('usage.modelQuotaRatesPending')}</p>}
       </div>
+      {draft && (
+        <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={(event) => {
+          event.preventDefault()
+          void save(Number(draft.value))
+        }}>
+          <label className="grid gap-1">
+            {draft.row.model} · {speedName(draft.row.speed)} · {t('usage.quotaSeedLabel')}
+            <Input key={draft.row.model + draft.row.speed} autoFocus className="w-44" type="number" min="0" step="any"
+              required disabled={saving} value={draft.value} onChange={(event) => setDraft({ ...draft, value: event.target.value })} />
+          </label>
+          <Button size="sm" type="submit" disabled={saving || !(Number(draft.value) > 0)}>{t('common.save')}</Button>
+          <Button size="sm" type="button" variant="outline" disabled={saving} onClick={() => setDraft(null)}>{t('common.cancel')}</Button>
+          {draft.row.manual && <Button size="sm" type="button" variant="ghost" disabled={saving} onClick={() => void save(null)}>
+            {t('usage.quotaAuto')}
+          </Button>}
+        </form>
+      )}
     </section>
   )
 }
@@ -767,9 +822,6 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers, onRateS
   const { t, i18n } = useTranslation()
   const [selectedMetric, setSelectedMetric] = useState<ModelShareMetric | null>(null)
   const [selectedPlan, setSelectedPlan] = useState('')
-  const [rateDraft, setRateDraft] = useState<string | null>(null)
-  const [savingRate, setSavingRate] = useState(false)
-  const { showToast } = useToast()
   const rankingRef = useRef<HTMLDivElement>(null)
   const plan = quotaPlans.find((item) => quotaPlanKey(item) === selectedPlan) ?? quotaPlans[0]
   const cycleStart = plan?.cycle_start
@@ -841,11 +893,6 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers, onRateS
           ) : <strong>{quotaPlanLabel(t, plan)}</strong>}
           {adaptive ? (
             <>
-              {adaptive.rate_editable && <Button variant="outline" size="sm" aria-expanded={rateDraft !== null}
-                onClick={() => setRateDraft(rateDraft === null ? String(Number(adaptive.usd_per_percent.toFixed(4))) : null)}>
-                {t('usage.editQuotaRate')}
-              </Button>}
-              <span>{t('usage.modelQuotaAdaptiveRate', { amount: formatCostCardValue(adaptive.usd_per_percent) })}</span>
               <span title={t('usage.modelQuotaObservedResetsAt', { time: formatBeijingTime(adaptive.resets_at) })}>
                 {t('usage.modelQuotaAdaptiveObserved', {
                   percent: percentFormat.format(adaptive.observed_percent / 100),
@@ -881,30 +928,6 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers, onRateS
           start: formatBeijingTime(cycleStart),
           end: formatBeijingTime(cycleEnd),
         })}</p>
-      )}
-      {isQuota && adaptive?.rate_editable && rateDraft !== null && (
-        <form className="mb-4 flex flex-wrap items-end gap-2" onSubmit={async (event) => {
-          event.preventDefault()
-          const rate = Number(rateDraft)
-          if (savingRate || !Number.isFinite(rate) || rate <= 0) return
-          setSavingRate(true)
-          try {
-            await api.setQuotaRate(rate)
-            setRateDraft(null)
-            showToast(t('usage.quotaRateSaved'), 'success')
-            await onRateSaved()
-          } catch (error) {
-            showToast(error instanceof Error ? error.message : t('common.error'), 'error')
-          } finally {
-            setSavingRate(false)
-          }
-        }}>
-          <label className="grid gap-1 text-xs">{t('usage.quotaSeedLabel')}
-            <Input className="w-36" type="number" min="0" step="any" required value={rateDraft}
-              onChange={(event) => setRateDraft(event.target.value)} />
-          </label>
-          <Button type="submit" disabled={savingRate || !(Number(rateDraft) > 0)}>{t('common.save')}</Button>
-        </form>
       )}
       {items.length === 0 ? (
         <EmptyPanel accent="blue" icon={<BarChart3 />}
@@ -979,7 +1002,7 @@ function ModelStatsPanel({ stats, quotaPlans = [], showFullUsageNumbers, onRateS
           )}
         </>
       )}
-      {isQuota && adaptive?.rate_editable && <QuotaModelRates rates={adaptive.model_rates} />}
+      {isQuota && adaptive?.rate_editable && <QuotaModelRates rates={adaptive.model_rates} onRateSaved={onRateSaved} />}
     </PanelShell>
   )
 }

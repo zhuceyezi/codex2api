@@ -39,6 +39,7 @@ type adaptiveQuotaState struct {
 	Calibrated   bool
 	CycleSeeded  bool
 	DailyRates   []UsageQuotaDailyRate `json:",omitempty"`
+	ManualRates  []UsageQuotaModelRate `json:",omitempty"`
 	SharedFit    *sharedQuotaFit
 	Trial        *adaptiveQuotaEvidence
 }

@@ -32,6 +32,7 @@ type sharedQuotaBlock struct {
 }
 
 type UsageQuotaModelRate struct {
+	Manual bool `json:"manual,omitempty"`
 	sharedQuotaGroup
 	USDPerPercent float64 `json:"usd_per_percent"`
 	Samples       int     `json:"samples"`
@@ -320,9 +321,37 @@ func dominantQuotaSpend(block sharedQuotaBlock, rates []UsageQuotaModelRate, ble
 	return sharedQuotaSpend{}, 0, false
 }
 
+func (s adaptiveQuotaState) currentModelRates() []UsageQuotaModelRate {
+	rates := s.fittedModelRates()
+	if len(s.ManualRates) == 0 {
+		return rates
+	}
+	rates = append([]UsageQuotaModelRate(nil), rates...)
+	for _, manual := range s.ManualRates {
+		rates = putModelRate(rates, manual)
+	}
+	return rates
+}
+
+func putModelRate(rates []UsageQuotaModelRate, item UsageQuotaModelRate) []UsageQuotaModelRate {
+	for i, r := range rates {
+		if r.sharedQuotaGroup == item.sharedQuotaGroup {
+			if item.USDPerPercent == 0 {
+				return append(rates[:i], rates[i+1:]...)
+			}
+			rates[i] = item
+			return rates
+		}
+	}
+	if item.USDPerPercent == 0 {
+		return rates
+	}
+	return append(rates, item)
+}
+
 // Preview a new tier from a continuous partial block. Never train on this
 // preview, replace an established rate, or carry it over a reset.
-func (s adaptiveQuotaState) currentModelRates() []UsageQuotaModelRate {
+func (s adaptiveQuotaState) fittedModelRates() []UsageQuotaModelRate {
 	fit := s.SharedFit
 	if fit == nil {
 		return nil

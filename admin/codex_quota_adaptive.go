@@ -58,13 +58,16 @@ func runQuotaProbes(ctx context.Context, requests <-chan struct{}, minInterval, 
 
 func (h *Handler) SetQuotaRate(c *gin.Context) {
 	var input struct {
-		Rate float64 `json:"usd_per_percent" binding:"required,gt=0"`
+		Model string  `json:"model" binding:"required,max=256"`
+		Speed string  `json:"speed" binding:"required,max=64"`
+		Auto  bool    `json:"auto"`
+		Rate  float64 `json:"usd_per_percent"`
 	}
-	if err := c.ShouldBindJSON(&input); err != nil {
-		writeError(c, http.StatusBadRequest, "请输入大于零的美元金额")
+	if err := c.ShouldBindJSON(&input); err != nil || (!input.Auto && input.Rate <= 0) || (input.Auto && input.Rate != 0) {
+		writeError(c, http.StatusBadRequest, "请选择模型和计价档，并输入正数金额或恢复自动换算")
 		return
 	}
-	if err := h.db.SetSharedQuotaRate(c.Request.Context(), input.Rate); err != nil {
+	if err := h.db.SetQuotaModelRate(c.Request.Context(), input.Model, input.Speed, input.Rate); err != nil {
 		writeError(c, http.StatusConflict, err.Error())
 		return
 	}

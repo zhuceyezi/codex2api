@@ -12,7 +12,7 @@ import (
 	"github.com/codex2api/internal/liveupdates"
 )
 
-const sharedQuotaFitVersion = 9
+const sharedQuotaFitVersion = 10
 
 type sharedQuotaFit struct {
 	Version       int
@@ -21,9 +21,6 @@ type sharedQuotaFit struct {
 	Pending       sharedQuotaBlock
 	Blocks        []sharedQuotaBlock
 	ModelRates    []UsageQuotaModelRate
-	SeedAt        int64 `json:",omitempty"`
-	// Decode the manual seed timestamp when upgrading from the single-jump fit.
-	JumpLoss *struct{ SeedAt int64 } `json:",omitempty"`
 }
 
 type sharedQuotaRate struct {
@@ -33,8 +30,10 @@ type sharedQuotaRate struct {
 
 var errQuotaStateChanged = errors.New("quota state changed concurrently")
 
-func (db *DB) SetSharedQuotaRate(ctx context.Context, rate float64) error {
-	if !db.adaptiveQuotaLocal || rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) || math.IsInf(1/rate, 0) {
+// A zero rate removes only this tier's override and exposes the live fit again.
+func (db *DB) SetQuotaModelRate(ctx context.Context, model, speed string, rate float64) error {
+	key := quotaModelGroup(model, speed)
+	if !db.adaptiveQuotaLocal || key.Model == "" || speed == "" || key.Speed != speed || rate < 0 || math.IsNaN(rate) || math.IsInf(rate, 0) || (rate > 0 && math.IsInf(1/rate, 0)) {
 		return errors.New("invalid shared quota rate")
 	}
 	for {
@@ -45,19 +44,8 @@ func (db *DB) SetSharedQuotaRate(ctx context.Context, rate float64) error {
 		if s.SharedFit == nil {
 			return errors.New("shared quota readings unavailable")
 		}
-		now := time.Now()
-		s.Confirmed, s.Trial = rate, nil
-		fit := s.SharedFit
-		fit.Pending = sharedQuotaBlock{}
-		fit.Blocks, fit.ModelRates = nil, nil
-		fit.SeedAt = now.Unix()
-		s.Calibrated = false
-		day := now.In(quotaHistoryLocation).Format(time.DateOnly)
-		if len(s.DailyRates) == 0 || s.DailyRates[len(s.DailyRates)-1].Date != day {
-			s.DailyRates = append(s.DailyRates, UsageQuotaDailyRate{Date: day})
-		}
-		s.DailyRates[len(s.DailyRates)-1].USDPerPercent = rate
-		err = db.saveAdaptiveQuota(ctx, previous, s, -1, 0, 0, sharedQuotaRate{generation: s.Last.Generation, from: now.Unix(), rate: rate})
+		s.ManualRates = putModelRate(s.ManualRates, UsageQuotaModelRate{sharedQuotaGroup: key, USDPerPercent: rate, Manual: true})
+		err = db.saveAdaptiveQuota(ctx, previous, s, -1, 0, 0)
 		if errors.Is(err, errQuotaStateChanged) {
 			continue
 		}
@@ -81,29 +69,25 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 	revision := fmt.Sprintf("%x", sha256.Sum256(prices))
 	replay := s.SharedFit == nil || s.SharedFit.Version < sharedQuotaFitVersion || s.SharedFit.PriceRevision != revision
 	if replay {
-		var seedAt int64
 		if s.SharedFit != nil {
 			previouslyProcessed = s.Last.At
-			seedAt = s.SharedFit.SeedAt
-			if s.SharedFit.JumpLoss != nil {
-				seedAt = max(seedAt, s.SharedFit.JumpLoss.SeedAt)
-			}
 		}
 		// Backfill the same blocks and rates the worker builds for live data.
 		end := s.Last.At
 		if len(readings) > 0 {
 			end = readings[len(readings)-1].at
 		}
-		start := max(seedAt, end-quotaCalibrationDays*24*60*60)
+		start := end - quotaCalibrationDays*24*60*60
 		var err error
 		readings, err = db.adaptiveQuotaReadings(ctx, start-1, end)
 		if err != nil {
 			return err
 		}
-		s.SharedFit = &sharedQuotaFit{Version: sharedQuotaFitVersion, PriceRevision: revision, SeedAt: seedAt}
+		s.SharedFit = &sharedQuotaFit{Version: sharedQuotaFitVersion, PriceRevision: revision}
 		s.Trial = nil
-		if seedAt == 0 {
-			s.DailyRates = nil
+		s.DailyRates = nil
+		if len(readings) > 0 {
+			s.Last = adaptiveQuotaReading{}
 		}
 	}
 	if len(readings) == 0 && !replay {
@@ -123,7 +107,7 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 			fit.Plateau, fit.Pending = adaptiveQuotaReading{}, sharedQuotaBlock{}
 			s.Anchor = adaptiveQuotaReading{}
 			continue
-		case !sameCycle || r.generation != last.Generation || r.used < last.Used || (fit.Plateau.At > 0 && fit.Plateau.At < fit.SeedAt):
+		case !sameCycle || r.generation != last.Generation || r.used < last.Used:
 			fit.Plateau, fit.Pending = next, sharedQuotaBlock{}
 			continue
 		case r.at-last.At > int64(quotaMaxIdleGap/time.Second):
@@ -169,6 +153,12 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 		}
 		fit.Pending.Points += r.used - plateau.Used
 		if fit.Pending.Points < sharedQuotaBlockPoints {
+			for _, r := range s.fittedModelRates() {
+				if r.Provisional {
+					point := s.dailyQuotaPoint(end)
+					point.ModelRates = putModelRate(point.ModelRates, r)
+				}
+			}
 			continue
 		}
 
@@ -185,16 +175,18 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 			s.Calibrated = true
 		}
 		fit.ModelRates = fitSharedQuotaModels(fit.Blocks, 1/s.Confirmed, next.Reset)
-		day := end.In(quotaHistoryLocation).Format(time.DateOnly)
-		if len(s.DailyRates) == 0 || s.DailyRates[len(s.DailyRates)-1].Date != day {
-			s.DailyRates = append(s.DailyRates, UsageQuotaDailyRate{Date: day})
-			if len(s.DailyRates) > quotaCalibrationDays {
-				s.DailyRates = s.DailyRates[1:]
-			}
-		}
-		point := &s.DailyRates[len(s.DailyRates)-1]
+		point := s.dailyQuotaPoint(end)
 		point.USDPerPercent = s.Confirmed
 		point.Samples++
+		// Keep the latest fit only for tiers with spend in a completed block that day.
+		for _, cost := range completed.Spend {
+			for _, r := range fit.ModelRates {
+				if r.sharedQuotaGroup == cost.sharedQuotaGroup && r.USDPerPercent > 0 {
+					point.ModelRates = putModelRate(point.ModelRates, r)
+					break
+				}
+			}
+		}
 
 		if next.At > previouslyProcessed {
 			// Match completed history to the observed movement. The forward
@@ -215,4 +207,15 @@ func (db *DB) advanceSharedQuota(ctx context.Context, s adaptiveQuotaState, stor
 		liveupdates.PublishImmediate(liveupdates.Usage, 0)
 	}
 	return nil
+}
+
+func (s *adaptiveQuotaState) dailyQuotaPoint(end time.Time) *UsageQuotaDailyRate {
+	day := end.In(quotaHistoryLocation).Format(time.DateOnly)
+	if len(s.DailyRates) == 0 || s.DailyRates[len(s.DailyRates)-1].Date != day {
+		s.DailyRates = append(s.DailyRates, UsageQuotaDailyRate{Date: day, USDPerPercent: s.Confirmed})
+		if len(s.DailyRates) > quotaCalibrationDays {
+			s.DailyRates = s.DailyRates[1:]
+		}
+	}
+	return &s.DailyRates[len(s.DailyRates)-1]
 }

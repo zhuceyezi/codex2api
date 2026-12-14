@@ -54,9 +54,10 @@ type UsageQuotaPlan struct {
 }
 
 type UsageQuotaDailyRate struct {
-	Date          string  `json:"date"`
-	USDPerPercent float64 `json:"usd_per_percent"`
-	Samples       int     `json:"samples"`
+	ModelRates    []UsageQuotaModelRate `json:"model_rates,omitempty"`
+	Date          string                `json:"date"`
+	USDPerPercent float64               `json:"usd_per_percent"`
+	Samples       int                   `json:"samples"`
 }
 
 type quotaCalibrationCache struct {
