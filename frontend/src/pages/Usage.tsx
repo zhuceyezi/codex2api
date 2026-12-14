@@ -1765,17 +1765,19 @@ function UsageEndpointText({ value }: { value: string }) {
 function StreamBadge({ stream }: { stream: boolean }) {
   const { t } = useTranslation()
   return (
-    <span
+    <Badge
+      variant="outline"
       className={cn(
-        'inline-flex h-[20px] items-center rounded-md px-1.5 font-sans text-[11px] font-medium leading-none ring-1 ring-inset',
+        usageRequestTypeBadgeClass,
         stream
-          ? 'bg-indigo-500/[0.08] text-indigo-600 ring-indigo-500/15 dark:bg-indigo-500/15 dark:text-indigo-300 dark:ring-indigo-400/20'
+          ? 'border-indigo-300 bg-indigo-50 text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950 dark:text-indigo-200'
           // 非流式是少数派,给琥珀色让它在一列 stream 里能被一眼挑出来
-          : 'bg-amber-500/[0.09] text-amber-700 ring-amber-500/20 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/20',
+          : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200',
       )}
     >
-      {stream ? 'stream' : 'sync'}
-    </span>
+      {stream && <Cloud aria-hidden="true" className="size-3" />}
+      {t(stream ? 'usage.streamCall' : 'usage.nonStreamCall')}
+    </Badge>
   )
 }
 function UsageRequestTypeBadges({ log }: { log: UsageLog }) {

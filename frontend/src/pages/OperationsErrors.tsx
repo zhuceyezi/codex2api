@@ -587,7 +587,7 @@ export default function OperationsErrors() {
                 <DetailPanel title={t('opsErrors.requestContext')}>
                   <DetailRow label={t('usage.tableEndpoint')} value={formatEndpoint(selectedLog)} mono />
                   <DetailRow label={t('usage.tableModel')} value={selectedLog.effective_model && selectedLog.effective_model !== selectedLog.model ? `${selectedLog.model} → ${selectedLog.effective_model}` : selectedLog.model || '-'} />
-                  <DetailRow label={t('usage.tableType')} value={selectedLog.stream ? 'stream' : 'sync'} />
+                  <DetailRow label={t('usage.tableType')} value={t(selectedLog.stream ? 'usage.streamCall' : 'usage.nonStreamCall')} />
                   <DetailRow label="Service Tier" value={selectedLog.service_tier || '-'} />
                   <DetailRow label="Reasoning" value={selectedLog.reasoning_effort || '-'} />
                 </DetailPanel>

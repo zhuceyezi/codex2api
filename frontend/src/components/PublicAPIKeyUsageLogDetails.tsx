@@ -8,6 +8,7 @@ import { Badge } from './ui/badge'
 import { UsageInputTokenCount } from './UsageLogMetrics'
 
 export function PublicUsageRequestType({ log }: { log: PublicAPIKeyUsageLog }) {
+  const { t } = useTranslation()
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <Badge
@@ -16,7 +17,7 @@ export function PublicUsageRequestType({ log }: { log: PublicAPIKeyUsageLog }) {
           ? 'bg-indigo-500/12 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-400'
           : 'bg-amber-500/12 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'}`}
       >
-        {log.stream ? 'stream' : 'sync'}
+        {t(log.stream ? 'usage.streamCall' : 'usage.nonStreamCall')}
       </Badge>
       <UsageDaybreakBadge program={log.daybreak_program} />
       <CompactionBadges compact={log.compact} hasCompactionHistory={log.has_compaction_history} />
