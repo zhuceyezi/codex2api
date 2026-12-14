@@ -7424,7 +7424,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	defer stopRetryKeepalive()
 	activateContinuousRetryKeepalive(c.Request.Context())
 
-	sessionIdentity := resolveRequestSessionIdentity(c.Request.Header, codexBody)
+	sessionIdentity := resolveChatSessionIdentity(c.Request.Header, rawBody, codexBody)
 	if pin == nil {
 		accountFilter = applyAffinityGroupRouting(c, sessionIdentity, accountFilter)
 	}

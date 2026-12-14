@@ -1513,8 +1513,50 @@ func ResolveSessionID(headers http.Header, body []byte) string {
 }
 
 func resolveRequestSessionIdentity(headers http.Header, body []byte) requestSessionIdentity {
+	return sessionIdentityWithExplicitID(headers, body, ResolveExplicitSessionID(headers, body))
+}
+
+// Chat 转换会过滤客户端元数据。优先使用原始会话头和显式缓存键，
+// 内容兜底仍基于转换后的实际输入，不让无关的客户端字段影响粘性。
+func resolveChatSessionIdentity(headers http.Header, raw, translated []byte) requestSessionIdentity {
+	explicitID := ResolveExplicitSessionID(headers, nil)
+	if explicitID == "" {
+		if key := gjson.GetBytes(raw, "prompt_cache_key"); key.Type == gjson.String {
+			explicitID = strings.TrimSpace(key.Str)
+		}
+	}
+	if explicitID == "" {
+		explicitID = workBuddyChatIdentity(headers, raw, translated)
+	}
+	return sessionIdentityWithExplicitID(headers, translated, explicitID)
+}
+
+// WorkBuddy 每轮都生成请求 ID，只有首轮 ID 随历史保留。只对明确声明
+// WorkBuddy 版本且首条用户消息带完整标记的请求启用；其他客户端即使
+// 携带同名字段也沿用原隔离策略。派生值随后仍按 API Key 隔离。
+func workBuddyChatIdentity(headers http.Header, raw, translated []byte) string {
+	version, ok := strings.CutPrefix(headers.Get("User-Agent"), "WorkBuddy/")
+	if !ok || version == "" || version[0] < '0' || version[0] > '9' {
+		return ""
+	}
+	first := gjson.GetBytes(raw, `messages.#(role=="user")`)
+	if first.Get("startsNewUserRequest").Type != gjson.True {
+		return ""
+	}
+	id := first.Get("conversationRequestId")
+	if id.Type != gjson.String || len(id.Str) != 32 {
+		return ""
+	}
+	parsed, err := uuid.Parse(id.Str)
+	if err != nil || parsed == uuid.Nil {
+		return ""
+	}
+	model := gjson.GetBytes(translated, "model").String()
+	return DeriveStableSessionUUIDv7("workbuddy:chat:first-turn:" + model + ":" + parsed.String())
+}
+
+func sessionIdentityWithExplicitID(headers http.Header, body []byte, explicitID string) requestSessionIdentity {
 	hasEngineFingerprint := EvaluateEngineFingerprint(headers, body, nil)
-	explicitID := ResolveExplicitSessionID(headers, body)
 	upstreamSeed := explicitID
 	if upstreamSeed == "" {
 		upstreamSeed = deriveContentSessionSeed(body)

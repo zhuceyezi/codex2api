@@ -185,13 +185,22 @@ func (wc *WsConnection) IsExpired() bool {
 	return time.Since(lastUsed) >= connectionIdleTimeout()
 }
 
-// IsOverAge 检查连接是否超过当前模式的最大寿命。到龄连接不能再接新请求：
-// 默认模式提前规避上游 60 分钟硬限制；弱网模式使用更短窗口主动轮换。
+// IsOverAge 统一决定取连、续链、保活及后台清理是否应轮换。
+// 只有近期处理过聊天的连接才延后轮换，Ping/Pong 不会刷新 lastUsed。
 func (wc *WsConnection) IsOverAge() bool {
 	if wc.createdAt == 0 {
 		return false
 	}
-	return time.Since(time.Unix(0, wc.createdAt)) > connectionMaxLifetime()
+	now := time.Now()
+	age := now.Sub(time.Unix(0, wc.createdAt))
+	if age >= connectionMaxLifetime() {
+		return true
+	}
+	if age < connRotationStart {
+		return false
+	}
+	return wc.session == nil || !wc.session.hasUserContext() ||
+		now.Sub(time.Unix(0, wc.lastUsed.Load())) >= connRotationIdle
 }
 
 // IsConnected 检查是否已连接
@@ -383,10 +392,20 @@ func (m *Manager) cleanupLoop() {
 func (m *Manager) evictExpired() {
 	m.connections.Range(func(key, value any) bool {
 		wc := value.(*WsConnection)
+		// 与取连共用池键锁，避免检查空闲后恰好有新请求拿到该连接。
+		lock, release := m.keyLock(wc.PoolKey)
+		defer release()
+		if !lock.TryLock() {
+			return true
+		}
+		defer lock.Unlock()
+		if current, ok := m.connections.Load(key); !ok || current != wc {
+			return true
+		}
 		if wc.session != nil && wc.session.PendingCount() > 0 {
 			return true
 		}
-		if wc.IsExpired() || !wc.IsConnected() || isRotatableOverAge(wc) {
+		if wc.IsExpired() || !wc.IsConnected() || wc.IsOverAge() {
 			m.discardConnectionFor(wc, connectionExpiryReason(wc))
 			if wc.session != nil {
 				m.notifyAccountWaiters(wc.session.AccountID)
@@ -648,7 +667,11 @@ func (m *Manager) AcquireConnection(
 				}
 				continue
 			}
-			m.DiscardConnection(wc)
+			if !wc.IsConnected() || wc.IsExpired() || wc.IsOverAge() {
+				m.discardConnectionFor(wc, connectionExpiryReason(wc))
+			} else {
+				m.DiscardConnection(wc)
+			}
 		}
 		accountLock.Lock()
 		capacity := m.reserveAccountConnectionCapacity(connectionCapacityRequest{accountID: account.ID(), limit: connectionLimit(kind), protectedKey: key, kind: kind})
@@ -977,16 +1000,6 @@ func canReuseConnection(wc *WsConnection) bool {
 		return false
 	}
 	return wc.session.PendingCount() == 0 && wc.readPumpReusable()
-}
-
-// isRotatableOverAge 连接已到龄且当前无在途请求，可安全轮转（销毁重建）。
-// 到龄但仍有在途请求的连接不动：50 分钟阈值留了 10 分钟余量，在途流仍能正常
-// 收完，等其结束后再轮转，避免掐断在途响应。
-func isRotatableOverAge(wc *WsConnection) bool {
-	if wc == nil || !wc.IsOverAge() {
-		return false
-	}
-	return wc.session == nil || wc.session.PendingCount() == 0
 }
 
 // probeConnection 发送 Ping 检测连接是否真正存活

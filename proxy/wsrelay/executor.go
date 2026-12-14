@@ -3,6 +3,7 @@ package wsrelay
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -228,9 +229,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	acquireElapsed := time.Since(acquireStart)
 	proxy.AddWsAcquireDuration(ctx, acquireElapsed)
 	reused := wc != nil && wc.createdAt > 0 && wc.createdAt < acquireStart.UnixNano()
-	if err2 == nil && reused {
-		log.Printf("[WS] 复用连接 account=%d connection=%p acquire_ms=%d", account.ID(), wc, acquireElapsed.Milliseconds())
-	} else if acquireElapsed >= time.Second {
+	if acquireElapsed >= time.Second {
 		log.Printf("[WS] 慢取连 account=%d acquire_ms=%d reused=%t success=%t", account.ID(), acquireElapsed.Milliseconds(), reused, err2 == nil)
 	}
 	if err2 != nil {
@@ -286,6 +285,14 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		e.manager.DiscardConnection(wc)
 		return nil, fmt.Errorf("发送 WebSocket 请求失败: %w", sendErr)
 	}
+
+	// 记录实际发送成功的连接和短摘要，方便区分换连接、换缓存键与工具定义变化。
+	// 不记录原始标识、工具描述或消息内容。
+	cacheHash := sha256.Sum256([]byte(gjson.GetBytes(wsBody, "prompt_cache_key").String()))
+	toolsHash := sha256.Sum256([]byte(gjson.GetBytes(wsBody, "tools").Raw))
+	log.Printf("[WS] 请求已发送 account=%d connection=%p acquire_ms=%d reused=%t stateless=%t cache_hash=%x tools_hash=%x",
+		account.ID(), wc, acquireElapsed.Milliseconds(), wc.createdAt > 0 && wc.createdAt < acquireStart.UnixNano(),
+		proxy.IsStatelessWebsocketSessionID(sessionID), cacheHash[:8], toolsHash[:8])
 
 	// 启动心跳
 	e.manager.StartHeartbeat(wc)
