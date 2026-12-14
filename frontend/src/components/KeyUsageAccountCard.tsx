@@ -36,7 +36,7 @@ import {
   KeyUsageAccountStatus,
   KeyUsageSubscription,
 } from "./KeyUsageAccountStatus";
-import { formatLongUsageWindowLabel } from "../lib/usageFormat";
+import { formatLongUsageWindowLabel, longUsageWindowSeconds, shortUsageWindowSeconds } from "../lib/usageFormat";
 
 export default function KeyUsageAccountCard({
   account,
@@ -76,6 +76,7 @@ export default function KeyUsageAccountCard({
     label: string;
     pct: number | null;
     reset?: string;
+    seconds: number;
     update?: string;
   }[] = [];
   if (account.usage_percent_5h != null || account.reset_5h_at) {
@@ -83,6 +84,7 @@ export default function KeyUsageAccountCard({
       label: "5h",
       pct: account.usage_percent_5h,
       reset: account.reset_5h_at,
+      seconds: shortUsageWindowSeconds,
       update: account.usage_updated_at_5h,
     });
   }
@@ -91,6 +93,7 @@ export default function KeyUsageAccountCard({
       label: "spark",
       pct: account.usage_percent_spark ?? null,
       reset: account.reset_spark_at,
+      seconds: shortUsageWindowSeconds,
       update: account.usage_updated_at_spark,
     });
   }
@@ -101,6 +104,7 @@ export default function KeyUsageAccountCard({
       }),
       pct: account.usage_percent_7d,
       reset: account.reset_7d_at,
+      seconds: longUsageWindowSeconds(account.long_window_seconds),
       update: account.usage_updated_at_7d,
     });
   }
@@ -211,6 +215,7 @@ export default function KeyUsageAccountCard({
                     label={row.label}
                     pct={row.pct}
                     resetAt={row.reset}
+                    windowSeconds={row.seconds}
                   />
                 ))}
                 {!windows.length && (
@@ -338,7 +343,7 @@ export default function KeyUsageAccountCard({
                     key={row.label}
                     className="space-y-2 rounded-xl border p-3"
                   >
-                    <AccountUsageBar label={row.label} pct={row.pct} />
+                    <AccountUsageBar label={row.label} pct={row.pct} resetAt={row.reset} windowSeconds={row.seconds} showReset={false} />
                     <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
                       <dt>{t("keyUsageAccounts.resetTime")}</dt>
                       <dd>{formatBeijingTime(row.reset, "—")}</dd>

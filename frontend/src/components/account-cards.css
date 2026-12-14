@@ -315,6 +315,17 @@
   background: color-mix(in srgb, var(--color-border) 75%, var(--color-card));
 }
 
+/* Compact windows still show the percentage at the budget marker. */
+.account-usage-track:has(.account-usage-budget-label) {
+  container-type: inline-size;
+}
+
+@container (max-width: 5rem) {
+  .account-usage-budget-label > span {
+    display: none;
+  }
+}
+
 .codex-account-card .account-usage-window__details {
   display: flex;
   flex-wrap: wrap;

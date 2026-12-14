@@ -156,6 +156,8 @@ import {
 } from "../lib/accountListPreferences";
 import {
   formatLongUsageWindowLabel,
+  longUsageWindowSeconds,
+  shortUsageWindowSeconds,
   getAccountStatusBadgeStatus,
   isOfficialCostHiddenAccount,
   isOfficialCostTooNew,
@@ -14599,14 +14601,14 @@ function hasUsageWindowDetail(detail?: AccountRow["usage_5h_detail"]): boolean {
   );
 }
 
-// 单行用量进度条
+// 各额度窗口的用量与均摊预算
 const USAGE_BAR_LABEL_CLASS = "w-10 shrink-0 text-[11px] font-medium text-muted-foreground";
-function UsageBar({ label, pct, resetAt, detail }: { label: string; pct: number; resetAt?: string; detail?: AccountRow["usage_5h_detail"] }) {
+function UsageBar({ label, pct, resetAt, detail, windowSeconds }: { label: string; pct: number; windowSeconds: number; resetAt?: string; detail?: AccountRow["usage_5h_detail"] }) {
   const { t } = useTranslation();
   const detailText = hasUsageWindowDetail(detail)
     ? `${formatCompactUsageNumber(detail?.requests)} ${t("accounts.usageReqUnit")} / ${formatCompactUsageNumber(detail?.tokens)} ${t("accounts.usageTokUnit")}`
     : undefined;
-  return <AccountUsageBar label={label} pct={pct} resetAt={resetAt} detailText={detailText} />;
+  return <AccountUsageBar label={label} pct={pct} resetAt={resetAt} detailText={detailText} windowSeconds={windowSeconds} />;
 }
 
 function UsageWindowStat({
@@ -14884,6 +14886,7 @@ function UsageCell({
   const sevenDayPresent = has7d || has7dDetail || has7dReset;
   // 长窗口标签:free/team plan 实为月窗(约 30 天),按真实周期显示 30d 而非误标 7d (issue #324)
   const longWindowLabel = formatLongUsageWindowLabel(account);
+  const longSeconds = longUsageWindowSeconds(account.usage_window_7d_seconds, account.usage_window_7d_kind);
   // 5h 是上游可选窗口：仅数据存在时展示，不再因 premium plan 强制占位（issue #382）
   const showFiveHour = fiveHourPresent;
 
@@ -14893,12 +14896,14 @@ function UsageCell({
         label="spark"
         pct={account.usage_percent_spark!}
         resetAt={account.reset_spark_at}
+        windowSeconds={shortUsageWindowSeconds}
       />
     ) : (
       <UsageBar
         label="spark"
         pct={0}
         resetAt={account.reset_spark_at}
+        windowSeconds={shortUsageWindowSeconds}
       />
     )
   ) : null;
@@ -14914,6 +14919,7 @@ function UsageCell({
               label="5h"
               pct={account.usage_percent_5h!}
               resetAt={account.reset_5h_at}
+              windowSeconds={shortUsageWindowSeconds}
               detail={account.usage_5h_detail}
             />
           ) : (
@@ -14929,6 +14935,7 @@ function UsageCell({
               label={longWindowLabel}
               pct={account.usage_percent_7d!}
               resetAt={account.reset_7d_at}
+              windowSeconds={longSeconds}
               detail={account.usage_7d_detail}
             />
           ) : (
@@ -14950,6 +14957,7 @@ function UsageCell({
               label={longWindowLabel}
               pct={account.usage_percent_7d!}
               resetAt={account.reset_7d_at}
+              windowSeconds={longSeconds}
               detail={account.usage_7d_detail}
             />
           ) : (
@@ -14974,6 +14982,7 @@ function UsageCell({
               label={longWindowLabel}
               pct={account.usage_percent_7d!}
               resetAt={account.reset_7d_at}
+              windowSeconds={longSeconds}
               detail={account.usage_7d_detail}
             />
           ) : (

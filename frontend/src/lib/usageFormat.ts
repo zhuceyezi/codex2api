@@ -11,6 +11,13 @@ export function rangeInputCacheHitRate(stats?: UsageStats | null): number {
   return inputCacheHitRate(stats?.today_cached_tokens, stats?.today_input_tokens ?? stats?.today_prompt_tokens)
 }
 
+export const shortUsageWindowSeconds = 5 * 3600
+
+export function longUsageWindowSeconds(seconds?: number, kind?: string): number {
+  if (seconds && Number.isFinite(seconds) && seconds > 0) return seconds
+  return (kind === 'monthly' ? 30 : 7) * 86_400
+}
+
 // 长窗口(7d 槽)的显示标签。plus/pro 为周窗(7d),free/team plan 实为月窗(约 30 天),
 // 标签写死 7d 会误导(issue #324)。优先用后端识别的窗口类型,其次按真实周期秒数推导,
 // 都未知时回退 '7d'(与后端槽位命名一致)。
