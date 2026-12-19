@@ -2157,6 +2157,25 @@ function ModelChipPreview({ labels }: { labels: string[] }) {
   )
 }
 
+function ModelObservation({ info }: { info?: Awaited<ReturnType<typeof api.getModelObservations>>[string] }) {
+  const { t } = useTranslation()
+  if (!info) return null
+  const details = [
+    info.context_window && t('settings.modelContext', { value: info.context_window.toLocaleString() }),
+    info.max_context_window && t('settings.modelMaxContext', { value: info.max_context_window.toLocaleString() }),
+    info.max_output_tokens && t('settings.modelOutput', { value: info.max_output_tokens.toLocaleString() }),
+    info.image_input && t('settings.modelImageInput'),
+    info.supported_reasoning_levels?.map(({ effort }) => effort).join(' / '),
+  ].filter(Boolean)
+  if (!details.length) return null
+  return (
+    <div className="mt-1 break-words text-[11px] leading-relaxed text-muted-foreground">
+      {details.join(' · ')}
+      <div>{t('settings.modelObserved', { count: info.accounts })} · {formatBeijingTime(info.observed_at)}</div>
+    </div>
+  )
+}
+
 function ModelRegistryPanel({
   items,
   lastSyncedLabel,
@@ -2171,6 +2190,16 @@ function ModelRegistryPanel({
   const { t } = useTranslation()
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState<'all' | 'text' | 'image'>('all')
+  const [observations, setObservations] = useState<Awaited<ReturnType<typeof api.getModelObservations>>>({})
+  useEffect(() => {
+    let active = true
+    if (!syncing) {
+      api.getModelObservations()
+        .then((data) => { if (active) setObservations(data) })
+        .catch(() => { if (active) setObservations({}) })
+    }
+    return () => { active = false }
+  }, [syncing])
   const imageCount = items.filter((model) => model.category === 'image').length
   const needle = query.trim().toLowerCase()
   const filtered = items.filter((model) => {
@@ -2224,9 +2253,11 @@ function ModelRegistryPanel({
                 !model.enabled && 'opacity-60',
               )}
             >
-              <span className="min-w-0 truncate font-mono text-xs font-semibold text-foreground" title={model.id}>
-                {model.id}
-              </span>
+              <div className="min-w-0">
+                <div className="truncate font-mono text-xs font-semibold text-foreground" title={model.id}>{model.id}</div>
+                <ModelObservation info={observations[model.id.toLowerCase()]} />
+                {model.last_seen_at && <div className="mt-1 text-[11px] text-muted-foreground">{t('settings.modelsLastSynced')} {formatBeijingTime(model.last_seen_at)}</div>}
+              </div>
               <div className="flex shrink-0 items-center gap-1">
                 {!model.enabled ? <Badge variant="outline" className="text-[10px]">{t('settings.modelDisabled')}</Badge> : null}
                 {model.pro_only ? <Badge variant="outline" className="text-[10px]">{t('settings.modelProOnly')}</Badge> : null}
@@ -2886,6 +2917,10 @@ export default function Settings() {
       codex_model_auto_sync_mode: cacheNormalized.codex_model_auto_sync_mode ?? 'off',
       codex_images_main_model: cacheNormalized.codex_images_main_model ?? '',
       codex_images_native_enabled: cacheNormalized.codex_images_native_enabled ?? false,
+      codex_ws_fallback_enabled: cacheNormalized.codex_ws_fallback_enabled ?? true,
+      codex_ws_fallback_respect_retry_after: cacheNormalized.codex_ws_fallback_respect_retry_after ?? true,
+      codex_ws_fallback_session_on_426: cacheNormalized.codex_ws_fallback_session_on_426 ?? true,
+      codex_ws_fallback_cooldown_seconds: cacheNormalized.codex_ws_fallback_cooldown_seconds ?? 300,
       persistent_first_token_timeout_seconds: cacheNormalized.persistent_first_token_timeout_seconds ?? 600,
       persistent_silence_exempt: cacheNormalized.persistent_silence_exempt ?? true,
       background_responses_enabled: cacheNormalized.background_responses_enabled ?? false,
@@ -2959,6 +2994,10 @@ export default function Settings() {
     codex_ws_hide_upstream_errors: true,
     codex_ws_silent_retry_enabled: true,
     codex_ws_silent_max_retries: 2,
+    codex_ws_fallback_enabled: true,
+    codex_ws_fallback_respect_retry_after: true,
+    codex_ws_fallback_session_on_426: true,
+    codex_ws_fallback_cooldown_seconds: 300,
     codex_ws_size_router_enabled: true,
     codex_ws_busy_acquire_max_wait_sec: 30,
     codex_ws_busy_overflow_enabled: false,
@@ -4975,6 +5014,26 @@ export default function Settings() {
                         onCheckedChange={(checked) => autoSaveBooleanField('codex_ws_size_router_enabled', checked)}
                       />
                     </SettingField>
+                    <SettingField label={t('settings.codexWSFallbackEnabled')} description={t('settings.codexWSFallbackEnabledDesc')} layout="switch">
+                      <Switch
+                        checked={settingsForm.codex_ws_fallback_enabled}
+                        onCheckedChange={(checked) => autoSaveBooleanField('codex_ws_fallback_enabled', checked)}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.codexWSFallbackRespectRetryAfter')} description={t('settings.codexWSFallbackRespectRetryAfterDesc')} layout="switch">
+                      <Switch
+                        checked={settingsForm.codex_ws_fallback_respect_retry_after}
+                        disabled={!settingsForm.codex_ws_fallback_enabled}
+                        onCheckedChange={(checked) => autoSaveBooleanField('codex_ws_fallback_respect_retry_after', checked)}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.codexWSFallbackSessionOn426')} description={t('settings.codexWSFallbackSessionOn426Desc')} layout="switch">
+                      <Switch
+                        checked={settingsForm.codex_ws_fallback_session_on_426}
+                        disabled={!settingsForm.codex_ws_fallback_enabled}
+                        onCheckedChange={(checked) => autoSaveBooleanField('codex_ws_fallback_session_on_426', checked)}
+                      />
+                    </SettingField>
                     <SettingField label={t('settings.codexWSBusyOverflowEnabled')} description={t('settings.codexWSBusyOverflowEnabledDesc')} layout="switch">
                       <Switch
                         checked={settingsForm.codex_ws_busy_overflow_enabled}
@@ -5001,6 +5060,25 @@ export default function Settings() {
                           void autoSaveSettingsPatch({
                             codex_ws_keepalive_interval_sec: value,
                           })
+                        }}
+                      />
+                    </SettingField>
+                    <SettingField
+                      label={t('settings.codexWSFallbackCooldownSeconds')}
+                      description={t('settings.codexWSFallbackCooldownSecondsDesc')}
+                      suffix={t('settings.unit.sec')}
+                      className={cn(!settingsForm.codex_ws_fallback_enabled && 'opacity-60')}
+                    >
+                      <DraftNumberInput
+                        min={1}
+                        max={86400}
+                        disabled={!settingsForm.codex_ws_fallback_enabled}
+                        value={settingsForm.codex_ws_fallback_cooldown_seconds}
+                        onValueChange={(value) => setSettingsForm(f => ({ ...f, codex_ws_fallback_cooldown_seconds: value }))}
+                        onValueCommit={(value) => {
+                          if (settingsForm.codex_ws_fallback_enabled && value !== persistedSettings?.codex_ws_fallback_cooldown_seconds) {
+                            void autoSaveSettingsPatch({ codex_ws_fallback_cooldown_seconds: value })
+                          }
                         }}
                       />
                     </SettingField>

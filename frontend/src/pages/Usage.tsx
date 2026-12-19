@@ -9,7 +9,7 @@ import { useTranslation } from 'react-i18next'
 import { createPortal } from 'react-dom'
 import { CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip as RechartsTooltip, XAxis, YAxis } from 'recharts'
 import { isAstra63 } from '../lib/astra'
-import { api } from '../api'
+import { api, buildUsageLogSearchParams } from '../api'
 import { getTimeRangeISO, getBucketConfig, type TimeRangeKey } from '../lib/timeRange'
 import UsageInsightsDeck from '../components/usage/UsageInsightsDeck'
 import UsageDateRangePopover, { formatCustomRangeChipLabel } from '../components/usage/UsageDateRangePopover'
@@ -2753,7 +2753,7 @@ export default function Usage() {
                   />
                 )}
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {runningCount > 0 && (
                   <span role="status" className="truncate font-medium text-sky-700 dark:text-sky-300" title={t('usage.runningCount', { count: runningCount })}>
                     {t('usage.runningCount', { count: runningCount })}
@@ -2773,6 +2773,55 @@ export default function Usage() {
                 >
                   <RefreshCw className={cn('size-3.5', logsLoading && 'animate-spin')} />
                   {t('common.refresh')}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={clearing || logsLoading || logsTotal === 0}
+                  onClick={async () => {
+                    const scope = buildLogFilterParams()
+                    setClearing(true)
+                    try {
+                      const preview = await api.previewUsageCleanup(scope)
+                      if (!preview.count) {
+                        showToast(t('usage.emptyCleanup'))
+                        return
+                      }
+                      const filters = Array.from(buildUsageLogSearchParams(scope))
+                        .filter(([key]) => key !== 'start' && key !== 'end')
+                      const confirmed = await confirm({
+                        title: t('usage.cleanupCount', { count: preview.count }),
+                        description: (
+                          <span className="grid gap-2 text-left">
+                            <span>{formatBeijingTime(scope.start)} – {formatBeijingTime(scope.end)}</span>
+                            {filters.length > 0 && (
+                              <span className="flex max-h-40 flex-wrap gap-1 overflow-auto">
+                                {filters.map(([key, value]) => (
+                                  <span key={key} className="break-all rounded bg-muted px-1.5 py-1 font-mono text-xs">{key} = {value}</span>
+                                ))}
+                              </span>
+                            )}
+                            <span>{t('usage.cleanupImpact')}</span>
+                          </span>
+                        ),
+                        confirmText: t('usage.cleanupSelected'),
+                        tone: 'destructive',
+                        confirmVariant: 'destructive',
+                      })
+                      if (!confirmed) return
+                      const result = await api.cleanupUsageLogs(scope, preview.fingerprint)
+                      showToast(t('usage.cleanupDone', { count: result.deleted }))
+                      setPage(1)
+                      void reload()
+                      void loadLogs()
+                    } catch {
+                      showToast(t('usage.cleanupFailed'), 'error')
+                    } finally {
+                      setClearing(false)
+                    }
+                  }}
+                >
+                  {t('usage.cleanupSelected')}
                 </Button>
                 <Button
                   variant="outline"
@@ -2802,7 +2851,7 @@ export default function Usage() {
                     }
                   }}
                 >
-                  {clearing ? t('usage.clearingLogs') : t('usage.clearLogs')}
+                  {clearing ? t('usage.clearingLogs') : t('usage.clearAllLogs')}
                 </Button>
               </div>
             </div>

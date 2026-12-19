@@ -107,6 +107,35 @@ Messages→Codex 的服务端 `web_search` 使用官方 Codex `/alpha/search`，
 
 当 Astra 在原生 Codex 路径上使用无状态续接时，网关尽量从原有响应缓存重建完整输入，包括加密推理、助手的 `phase`、工具调用及 `reasoning_deadline`、`current_time_reminder`、`clock_call`、`clock_call_output`。缓存受写入策略、容量、TTL 和原账号凭据约束。客户端应保留完整历史以便缓存缺失时重发。收到 `response.incomplete` 且 `incomplete_details.reason` 为 `reasoning_deadline_exceeded` 表示已到期，即使没有输出也不会自动重试。
 
+### 客户端视频理解
+
+通过 `/v1/responses` 发送 [OpenAI 客户端视频请求](https://developers.openai.com/api/docs/guides/tools-video-understanding)。以下请求适用于 HTTP JSON、SSE 和 Responses WebSocket（在 WebSocket 上补充 `"type": "response.create"`）。
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "store": false,
+  "include": ["reasoning.encrypted_content"],
+  "parallel_tool_calls": false,
+  "tools": [{"type": "video_read", "execution": "client"}],
+  "input": [{"role": "user", "content": [
+    {"type": "input_text", "text": "描述视频里的动作，标出关键时间点。"},
+    {"type": "input_video_reference", "execution": "client", "video_id": "clip"}
+  ]}]
+}
+```
+
+**Codex OAuth** 通过普通函数调用请求客户端抽帧。原视频留在客户端。网关只向模型发送客户端返回的元数据、时间戳和画面。请将 `video_id` 绑定到已授权的视频，不要将模型输出用作文件路径。客户端可参考 [OpenAI Python 示例](https://github.com/openai/openai-python/tree/main/examples/responses/client_side_video_understanding)。
+
+1. 将每轮完整的 `response.output` 按顺序追加到原 `input`，包括加密推理项。随后追加对应的工具结果，保留同一个 `call_id` 和 `execution: "client"`。
+2. 收到 `video_metadata_call` 时，返回 `video_metadata_call_output`。在 `output` 中提供 `duration_seconds`、`width`、`height`、`source_fps` 和布尔值 `has_audio`。
+3. 收到 `video_read_call` 时，按 `frames.fps` 在左闭右开区间 `[start_seconds, end_seconds)` 采样。用 `video_read_call_output` 回传 `output.frames`，每帧带递增的 `timestamp_seconds` 和内联 JPEG 或 PNG 的 `image_url`。无法读取时，`output` 可填写简短的错误说明。
+4. 使用相同模型、工具和更新后的完整历史再次请求，直到收到回答。每次请求单独计量，历史画面也会计入请求体大小，默认上限为 48 MiB。
+
+OAuth 路径每个请求仅支持一个视频和一个 `video_read` 工具，每次读取最多 12 帧。请省略 `previous_response_id` 和 `tool_choice`。当前仅支持画面，不提供音轨分析、服务端上传或 `execution: "server"`。
+
+**原生 OpenAI Responses 中转** 直接转发视频工具、引用及调用历史，保留 `file_id`、`call_id`、`compression` 和音频字段。服务端读取需要提前在对应上游上传文件。实际能力取决于上游账号和模型。请为多轮请求选择固定的账号类型，避免混用两种协议。
+
 ## Responses 后台任务
 
 管理员可在 [持久推理与后台任务](CONFIGURATION.md#持久推理与后台任务) 中开启创建权限。需要数据库中启用的下游 API Key 和支持 [Background mode](https://developers.openai.com/api/docs/guides/background) 的 OpenAI Responses API Key 中转。持久推理可单独使用，不会自动转入后台。以下示例在上面的请求体中增添 `background` 和 `stream`。
@@ -155,7 +184,7 @@ X-Codex2API-Affinity-Key: tenant-user-or-conversation-id
 
 **配置方式:**
 
-1. 通过管理后台 `/admin/settings` 页面配置
+1. 在管理后台 `/admin/api-keys` 创建或编辑密钥。可为每把密钥单独设置[来源 IP 白名单](CONFIGURATION.md#api-key-来源-ip-白名单)。启用后，未匹配或无法识别的客户端 IP 会收到 HTTP 403，错误类型为 `permission_error`，错误码为 `ip_not_allowed`。
 2. 普通公共接口仅在没有配置任何 API Key 且显式开启 `CODEX_ALLOW_ANONYMOUS=true` 时允许匿名访问；默认禁止。异步图片任务要求后台创建的 API Key。
 
 ### Admin Secret 认证
@@ -609,12 +638,17 @@ curl 'https://your-host/v1/images/jobs/42/result' \
 
 **端点:** `GET /v1/models`
 
-**说明:** 获取当前 API Key 可见的模型。第三方客户端可读取每个 `data[]` 条目上的两个可选字段来生成推理强度菜单，无需额外参数。
+**说明:** 获取当前 API Key 可见的模型。第三方客户端可读取每个 `data[]` 条目上的可选字段，生成推理强度菜单并显示上下文限制，无需额外参数。
 
 | 字段 | 含义 |
 | --- | --- |
+| `context_window` | 默认上下文窗口，单位为 Token。 |
+| `max_context_window` | 可配置的最大上下文窗口。 |
+| `max_output_tokens` | 单次最大输出 Token 数。 |
 | `supported_reasoning_levels` | 可选档位，例如 `[{"effort":"low","description":"Low reasoning"},{"effort":"high","description":"High reasoning"}]`。客户端将选中的 `effort` 用于 Chat Completions 的 `reasoning_effort` 或 Responses 的 `reasoning.effort`。 |
 | `default_reasoning_level` | 已公布档位中的默认项。字段缺失时，客户端可保留“上游默认”，并在调用时省略 Effort。 |
+
+Codex 上述三个数值分别取当前 API Key 对应的候选账号已声明值的最小值。候选账号缺少有效记录、凭据版本已变化或混合路由无法确认能力时，省略对应字段。管理员可以在模型列表中查看账号清单的汇总信息（`GET /api/admin/models/observations`）。后台只统计有记录的 Codex 账号，统计范围与单个 API Key 的可用范围可能不同。
 
 对 Codex 和 Grok，同一模型能路由到多个账号时，只公布各账号共同声明、且网关可按所选值转发的档位。默认值也须一致。若有可路由账号缺少档位记录、凭据已更换或没有共同档位，条目仍然可见，两个字段省略。省略表示网关无法为这个 Key 给出可选菜单。`none` 只有被明确列出时才是可选档位。
 
@@ -2147,9 +2181,17 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
 }
 ```
 
+当网关能够确认最终推理强度时，日志的 `reasoning_effort` 记录实际转发值。请求明确指定强度时，`requested_reasoning_effort` 可用来对照规则改写前的值。旧记录缺失该字段。
+
+#### 按筛选条件清理请求记录
+
+1. 调用 `GET /api/admin/usage/logs/cleanup-preview`，传入 RFC3339 格式的 `start`、`end` 和请求日志筛选项。支持账号、API Key、模型、渠道、端点、状态、请求类型、重试、传输及搜索等条件。范围与列表查询一致，覆盖所有匹配页，不接受分页参数。
+2. 核对返回的 `count`。确认后向 `POST /api/admin/usage/logs/cleanup` 发送相同的查询参数和 JSON 请求体 `{"fingerprint":"<预览返回的指纹>"}`。成功返回 `deleted` 条数。范围或记录变化时返回 409，需要重新预览。
+3. 匹配明细永久删除，区间统计按剩余记录重算。保留全局累计以及最近 30 天内限额计算所需的最少计量数据，过期计量记录在后续清理时回收。
+
 #### DELETE /api/admin/usage/logs
 
-清空使用日志。
+清空所有使用日志，不接受筛选参数。该兼容接口同时清理窗口用量数据，保留全局累计。请勿用于按条件清理。
 
 **响应:**
 
@@ -2223,10 +2265,12 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
 ```json
 {
   "name": "production",
-  "key": "sk-custom-key",
   "quota_limit": 10,
   "expires_in_days": 30,
-  "allowed_group_ids": [1]
+  "allowed_group_ids": [1],
+  "limits": {
+    "ip_allow": ["192.0.2.10", "198.51.100.0/24", "2001:db8:42::/48"]
+  }
 }
 ```
 
@@ -2238,6 +2282,7 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
 | expires_at          | string    | 否   | RFC3339 或本地日期时间                 |
 | expires_in_days     | number    | 否   | N 天后过期；0 表示不过期               |
 | allowed_group_ids   | integer[] | 否   | 允许调度的账号分组；空数组表示全部分组 |
+| limits.ip_allow     | string[]  | 否   | 最多 128 个 IPv4、IPv6 地址或 CIDR 网段，任意一项匹配即可。省略或传 `[]` 表示不限来源 |
 
 **响应:**
 
@@ -2249,13 +2294,21 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
   "quota_limit": 10,
   "quota_used": 0,
   "expires_at": "2026-06-12T00:00:00Z",
-  "allowed_group_ids": [1]
+  "allowed_group_ids": [1],
+  "limits": {
+    "allow_live": true,
+    "ip_allow": ["192.0.2.10", "198.51.100.0/24", "2001:db8:42::/48"]
+  }
 }
 ```
 
 #### PATCH /api/admin/keys/:id
 
 编辑 API 密钥名称、额度、过期时间和允许账号分组。字段省略时保持原值。
+
+只更新来源 IP 白名单时，发送 `{"limits":{"ip_allow":["192.0.2.10","2001:db8:42::/48"]}}` 即可保留其他限额和权限。发送 `{"limits":{"ip_allow":[]}}` 可解除 IP 限制。提交其他 `limits` 字段时请沿用原有的整组替换方式，其中省略的 `ip_allow` 会保留。
+
+创建和更新均会去重并将 CIDR 规范为网络地址。非法地址、空字符串、`null`、重复的 `ip_allow` 字段或超出条数上限会使整个请求返回 400。请在管理接口中查看保存后的规则，公共用量页不会展示这些地址。
 
 **请求:**
 
@@ -2275,6 +2328,7 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
 | expires_at          | string/null | 新过期时间；null 清除过期时间          |
 | expires_in_days     | number      | N 天后过期；0 清除过期时间             |
 | allowed_group_ids   | integer[]   | 允许调度的账号分组；空数组表示全部分组 |
+| limits.ip_allow     | string[]    | 省略保留当前白名单，`[]` 清空 |
 
 **响应:**
 

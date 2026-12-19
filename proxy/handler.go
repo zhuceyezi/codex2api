@@ -62,6 +62,7 @@ type Handler struct {
 	OnModelRequest func()
 
 	conversations   *ConversationRecorder
+	wsTransports    wsTransportCache
 	store           *auth.Store
 	configKeys      map[string]bool // 配置文件中的静态 key
 	db              *database.DB
@@ -2380,6 +2381,10 @@ func isWebsocketMessageTooBigError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var advertised *WebsocketMessageTooLargeError
+	if errors.As(err, &advertised) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "message too big") ||
 		strings.Contains(msg, "close 1009") ||
@@ -3555,6 +3560,20 @@ func (h *Handler) authMiddleware() gin.HandlerFunc {
 	return h.authMiddlewareWithQuotaRead(false)
 }
 
+// Cache the key policy, never the decision. Gin resolves the client through
+// the same trusted proxy chain used for usage logs and connection limits.
+func checkAPIKeyIP(c *gin.Context, row *database.APIKeyRow) *api.APIError {
+	if len(row.Limits.IPAllow) == 0 {
+		return nil
+	}
+	ip := c.ClientIP()
+	if row.Limits.AllowsIP(ip) {
+		return nil
+	}
+	security.SecurityAuditLog("AUTH_FAILED_IP_NOT_ALLOWED", fmt.Sprintf("key_id=%d ip=%s", row.ID, security.SanitizeLog(ip)))
+	return api.ErrIPNotAllowed
+}
+
 func (h *Handler) authMiddlewareWithQuotaRead(allowQuotaRead bool) gin.HandlerFunc {
 	allowAnonymous := h.cfg != nil && h.cfg.AllowAnonymousV1
 	return func(c *gin.Context) {
@@ -3626,6 +3645,11 @@ func (h *Handler) authMiddlewareWithQuotaRead(allowQuotaRead bool) gin.HandlerFu
 			maskedKey := security.MaskAPIKey(key)
 			security.SecurityAuditLog("AUTH_FAILED_EXPIRED_KEY", fmt.Sprintf("path=%s ip=%s key=%s", c.Request.URL.Path, c.ClientIP(), maskedKey))
 			api.SendError(c, api.NewAPIError(api.ErrCodeInvalidAuth, "API key has expired", api.ErrorTypeAuthentication))
+			c.Abort()
+			return
+		}
+		if err := checkAPIKeyIP(c, apiKeyRow); err != nil {
+			api.SendError(c, err)
 			c.Abort()
 			return
 		}
@@ -4552,6 +4576,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	var lastRetryAfter string
 	retryExclusions := newRetryAccountExclusions()
 	var wsHTTPFallback websocketHTTPFallbackState
+	wsTurn := h.newWSTransportTurn(sessionIdentity, apiKeyID, downstreamAuthorizationHeader(c.Request), "", maxRetries, continuousRetryPolicy)
 	invalidEncryptedContentRetried := false
 	antigravityRefreshRetried := map[int64]bool{}
 	antigravityBareRefusals := newAntigravityBareRefusalTracker()
@@ -4586,16 +4611,36 @@ func (h *Handler) Responses(c *gin.Context) {
 		} else if !retainedHTTPFallback {
 			quotaAffinityReleased := false
 			if turnContinuationPinned {
-				if limited := h.quotaBlockedContinuationAccount(turnAccountID); limited != nil {
+				if blocked := h.quotaBlockedContinuationAccountState(turnAccountID); blocked.account != nil && !blocked.shouldHoldForTransientRecovery(retryExclusions.ForSelection()) {
 					if continuationUnavailable {
+						contextErr := responsesWSContextUnavailable(continuationStatus, continuationReason)
+						logQuotaFailoverRejected(c, "http", blocked, attempt+1, rawBody, contextErr)
+						if quotaFailoverShouldReturnRateLimit(rawBody, blocked, contextErr) {
+							sendQuotaFailoverHTTPRejection(c, isStream, rawBody, blocked, contextErr)
+							return
+						}
+						if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
+							return
+						}
+						if isStream && writeCommittedResponsesRetryError(c, "Previous response context is unavailable") {
+							return
+						}
 						sendResponseContextUnavailable(c, continuationStatus, continuationReason, bodyPreparation)
 						return
 					}
-					replayRaw, contextErr := responsesQuotaReplayBody(rawBody, codexBody)
+					failoverDomain, allowEncryptedCompaction := quotaFailoverCompactionDomain(blocked.account, compactionAffinity)
+					replayRaw, contextErr := responsesQuotaReplayBodyWithOptions(rawBody, codexBody, quotaFailoverReplayOptions{
+						allowEncryptedCompaction: allowEncryptedCompaction,
+					})
 					if contextErr != nil {
-						logQuotaFailoverRejected(c, "http", limited.ID(), attempt+1, rawBody, contextErr)
-						api.SendError(c, contextErr)
+						logQuotaFailoverRejected(c, "http", blocked, attempt+1, rawBody, contextErr)
+						sendQuotaFailoverHTTPRejection(c, isStream, rawBody, blocked, contextErr)
 						return
+					}
+					compactionCount := quotaFailoverEncryptedCompaction(replayRaw)
+					if compactionCount > 0 && !compactionAffinity.Known && failoverDomain != "" {
+						// Provenance 过期或未命中时仍须把切号候选约束在与原账号相同的兼容域内，防止跨域发送加密 compaction。
+						accountFilter = compactionDomainFilter(failoverDomain, accountFilter)
 					}
 					rawBody = replayRaw
 					codexBody, _ = sjson.DeleteBytes(codexBody, "client_metadata.x-codex-turn-state")
@@ -4603,8 +4648,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					turnContinuationPinned = false
 					quotaFailover = true
 					quotaAffinityReleased = true
-					h.store.UnbindSessionAffinity(affinityKey, limited.ID())
-					log.Printf("[quota-failover] complete HTTP context admitted; releasing exhausted account affinity (account=%d, attempt=%d, encrypted_reasoning=%d)", limited.ID(), attempt+1, quotaFailoverEncryptedReasoning(rawBody))
+					h.store.UnbindSessionAffinity(affinityKey, blocked.account.ID())
+					log.Printf("[quota-failover] complete HTTP context admitted; releasing blocked account affinity (account=%d, attempt=%d, transient=%t, encrypted_reasoning=%d, encrypted_compaction=%d)",
+						blocked.account.ID(), attempt+1, blocked.transientOnly, quotaFailoverEncryptedReasoning(rawBody), compactionCount)
 				}
 			}
 			affinityGuard = auth.SessionAffinityGuard{}
@@ -4643,15 +4689,8 @@ func (h *Handler) Responses(c *gin.Context) {
 				h.sendFinalUpstreamError(c, lastStatusCode, lastBody)
 				return
 			}
-			if compactionAffinity.Known {
-				if isStream && writeCommittedResponsesRetryError(c, "No account is available for the upstream that created this compaction state") {
-					return
-				}
-				sendCompactionUpstreamUnavailable(c)
-				return
-			}
-			// 候选被 scope 预算剔空时给出真实原因，而不是含糊的「无可用账号」。
 			if msg := scopeBudgetExhaustedMessage(c); msg != "" {
+				// 候选被 scope 预算剔空时给出真实原因，而不是含糊的「无可用账号」。
 				if isStream && writeCommittedResponsesRetryError(c, msg) {
 					return
 				}
@@ -4660,7 +4699,8 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			if limited := h.store.UsageLimitedCandidateSummary(apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy); limited.Found {
 				// 瞬时 throttle 与额度耗尽要给下游不同信号：前者带 Retry-After 让它秒级
-				// 退避后重试同一上游，后者才值得 failover/标记账号。
+				// 退避后重试同一上游，后者才值得 failover/标记账号。同兼容域账号全部限流时
+				// 应优先给出 429，而非退化为 503 compaction_upstream_unavailable。
 				msg := usageLimitedPoolMessages(limited)
 				if isStream && writeCommittedResponsesRetryError(c, msg.English) {
 					return
@@ -4669,6 +4709,13 @@ func (h *Handler) Responses(c *gin.Context) {
 					c.Header("Retry-After", strconv.Itoa(msg.RetryAfterSeconds))
 				}
 				SendAPIKeyLimitError(c, http.StatusTooManyRequests, msg.Chinese)
+				return
+			}
+			if compactionAffinity.Known {
+				if isStream && writeCommittedResponsesRetryError(c, "No account is available for the upstream that created this compaction state") {
+					return
+				}
+				sendCompactionUpstreamUnavailable(c)
 				return
 			}
 			if continuationUnavailable && !relayContinuationAttempted {
@@ -4716,6 +4763,12 @@ func (h *Handler) Responses(c *gin.Context) {
 			sendResponsesCompatibilityError(c, compatibilityErr)
 			return
 		}
+		attemptBody, video, videoErr := prepareCodexClientVideo(account, rawBody, codexBody)
+		if videoErr != nil {
+			h.store.Release(account)
+			sendResponsesCompatibilityError(c, videoErr)
+			return
+		}
 		if parent != nil && !parent.matches(nativeWSAccountProvenance(account)) {
 			h.store.Release(account)
 			sendResponseContextUnavailable(c, http.StatusConflict, "incompatible_persistent_context", bodyPreparation)
@@ -4733,7 +4786,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 		}
 		if wsHTTPFallback.ForceHTTP() {
-			log.Printf("上游 WebSocket 1009 后启动 HTTP 降级尝试 (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/responses, ws_elapsed_ms=%d)", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsHTTPFallback.WSElapsed().Milliseconds())
+			log.Printf("上游 WebSocket 转 HTTP 降级尝试 (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/responses, ws_elapsed_ms=%d)", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsHTTPFallback.WSElapsed().Milliseconds())
 		}
 		attemptEffectiveModel := effectiveModel
 		attemptLogEffectiveModel := logEffectiveModel
@@ -4749,11 +4802,12 @@ func (h *Handler) Responses(c *gin.Context) {
 		if useWebsocket && globalWSSizeRouter.PreferHTTP(len(codexBody)) {
 			useWebsocket = false
 			if attempt == 0 {
-				log.Printf("[WS] 请求体 %dKB 达到已学习的 1009 体积阈值，直接走 HTTP 上游 (endpoint=/v1/responses)", len(codexBody)/1024)
+				log.Printf("[WS] 请求体 %dKB 达到已学习的 1009 体积阈值，直接走 HTTP 上游 (source=learned_threshold, endpoint=/v1/responses)", len(codexBody)/1024)
 			}
 		}
 		// OpenAI Responses 中转的上游 WebSocket 是账号自己的开关，不吃全局强制 WS，
 		// 也不吃 Codex 的 1009 体积学习。生图仍由上面的判断留在 HTTP。
+		useWebsocket = wsTurn.choose(useWebsocket, account, proxyURL, generalRetries, time.Now())
 		if openAIResponsesRelayUsesUpstreamWebsocket(account, rawBody) {
 			useWebsocket = true
 		}
@@ -4781,7 +4835,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if lastUpstreamCancel != nil {
 				lastUpstreamCancel()
 			}
-			upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
+			upstreamCtx, upstreamCancel := requestUpstreamContext(c.Request.Context(), isStream)
 			readCtx := upstreamResponseReadContext(c.Request.Context(), upstreamCtx, continuousRetryPolicy)
 			lastUpstreamCancel = upstreamCancel
 			ttftGuard := (*firstTokenTimeoutGuard)(nil)
@@ -5716,7 +5770,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		if lastUpstreamCancel != nil {
 			lastUpstreamCancel()
 		}
-		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
+		upstreamCtx, upstreamCancel := requestUpstreamContext(c.Request.Context(), isStream)
 		readCtx := upstreamResponseReadContext(c.Request.Context(), upstreamCtx, continuousRetryPolicy)
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		// 身份按 attempt 附加实际选中账号维度：account_* 门随重试换号重新匹配（issue #410）。
@@ -5727,13 +5781,13 @@ func (h *Handler) Responses(c *gin.Context) {
 		upstreamCtx = withFirstTokenTimeoutGuard(upstreamCtx, ttftGuard)
 		// WebSocket 上游下剥离自动注入的图片工具，防止模型自主生图产生大体积
 		// 数据卡死 WS 流（issue #220）。显式生图请求已在上面强制走 HTTP。
-		upstreamBody := codexBody
+		upstreamBody := attemptBody
 		var persistentProvenance *nativeWSReplayProvenance
 		if persistentOwner != "" {
 			persistentProvenance = nativeWSAccountProvenance(account)
 		}
 		if useWebsocket {
-			upstreamBody = stripResponsesImageGenerationTool(codexBody)
+			upstreamBody = stripResponsesImageGenerationTool(attemptBody)
 		}
 		// service_tier 记账按 payload 规则改写后的值归因（覆写 service_tier 的规则才生效）。
 		// 按尝试重算：不同尝试的生效模型/账号可能不同，规则按模型或账号门匹配则结果随之变化。
@@ -5742,7 +5796,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		upstreamCtx = WithCodexTurnStateAffinityKey(upstreamCtx, affinityKey)
 		guardCodexTurnStateEcho(affinityKey, account, downstreamHeaders)
 		resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
-			return ExecuteRequest(upstreamCtx, account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
+			return ExecuteRequest(wsTurn.withGeneration(upstreamCtx), account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
 		})
 		durationMs := int(time.Since(start).Milliseconds())
 
@@ -5764,9 +5818,12 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			if useWebsocket && kind == upstreamErrorKindMessageTooBig {
 				wsElapsed := time.Since(start)
-				globalWSSizeRouter.RecordMessageTooBig(len(codexBody))
-				wsHTTPFallback.Retain(account, proxyURL, wsElapsed, websocketMessageTooBigSource(reqErr.Error()))
-				log.Printf("上游 WebSocket 1009，保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/responses, ws_elapsed_ms=%d): %v", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), reqErr)
+				wsHTTPFallback.retainSizeError(account, proxyURL, wsElapsed, reqErr, len(codexBody))
+				log.Printf("上游 WebSocket 消息超限，保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/responses, ws_elapsed_ms=%d): %v", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), reqErr)
+				continue
+			}
+			if reason := wsTurn.requestFailure(c.Request.Context(), reqErr, time.Now()); reason != "" {
+				wsHTTPFallback.Retain(account, proxyURL, time.Since(start), reason)
 				continue
 			}
 			retryable := isRetryableRequestErrorForContext(c.Request.Context(), reqErr, continuousRetryPolicy)
@@ -5777,7 +5834,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			// 传输类失败粘滞同号重试:不记账号失败、不解绑亲和、不硬排除(issue #331)
 			// busy acquire 超时不粘滞同号：同 key 再等只会重复排队，直接换号（issue #413）
 			stickyRetry := h.shouldStickyTransportRetry(reqErr, kind, timedOut, shouldRetry, continuousRetryPolicy)
-			if retryable && shouldPenalizeTransportKind(kind) && !(timedOut && shouldRetry) && !stickyRetry {
+			if retryable && shouldPenalizeTransportKind(kind) && !(timedOut && shouldRetry) && !stickyRetry && !wsTurn.isRetrying() {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
 			h.store.Release(account)
@@ -5795,7 +5852,11 @@ func (h *Handler) Responses(c *gin.Context) {
 				continue
 			}
 			if retryable && !timedOut && !stickyRetry {
-				retryExclusions.MarkRequestFailure(account.ID(), reqErr, maxRetries, continuousRetryPolicy)
+				if wsTurn.isRetrying() {
+					retryExclusions.MarkSoft(account.ID())
+				} else {
+					retryExclusions.MarkRequestFailure(account.ID(), reqErr, maxRetries, continuousRetryPolicy)
+				}
 			}
 
 			// 不可重试的结构化错误直接返回
@@ -6066,6 +6127,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					})
 					_ = SendDownstreamGuardTerminalHTTP(c, &downstreamMu, &clientGone, "responses", reqGuard.TrippedReason())
 					return false
+				}
+				if data = video.project(sseEvent, data); data == nil {
+					return true
 				}
 				if continuousRetryBuffersAttempts(continuousRetryPolicy) {
 					compactionProvenancePayloads = append(compactionProvenancePayloads, bytes.Clone(data))
@@ -6341,6 +6405,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					})
 					return false
 				}
+				if data = video.project(sseEvent, data); data == nil {
+					return true
+				}
 				if continuousRetryBuffersAttempts(continuousRetryPolicy) {
 					compactionProvenancePayloads = append(compactionProvenancePayloads, bytes.Clone(data))
 				} else {
@@ -6455,6 +6522,12 @@ func (h *Handler) Responses(c *gin.Context) {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}
 		downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
+		if reason := wsTurn.stream(c.Request.Context(), outcome, gotTerminal, terminalFailurePayload, readErr, writeErr, downstreamWrote); reason != "" {
+			_ = streamAttempt.Close()
+			resp.Body.Close()
+			wsHTTPFallback.Retain(account, proxyURL, time.Since(start), reason)
+			continue
+		}
 		if shouldFallbackWebsocketMessageTooBigToHTTP(outcome, useWebsocket, downstreamWrote, c.Request.Context().Err(), writeErr) {
 			_ = streamAttempt.Close()
 			wsElapsed := time.Since(start)
@@ -6479,7 +6552,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			recyclePooledClient(account, proxyURL)
 			if isFirstTokenTimeoutOutcome(outcome) {
 				retryExclusions.MarkSoftFirstTokenTimeout(account.ID())
-			} else {
+			} else if !wsTurn.isRetrying() {
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 			}
 			resp.Body.Close()
@@ -7804,6 +7877,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	var lastBody []byte
 	retryExclusions := newRetryAccountExclusions()
 	var wsHTTPFallback websocketHTTPFallbackState
+	wsTurn := h.newWSTransportTurn(sessionIdentity, apiKeyID, downstreamAuthorizationHeader(c.Request), "", maxRetries, continuousRetryPolicy)
 	antigravityRefreshRetried := map[int64]bool{}
 	antigravityBareRefusals := newAntigravityBareRefusalTracker()
 
@@ -7895,7 +7969,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		if wsHTTPFallback.ForceHTTP() {
-			log.Printf("上游 WebSocket 1009 后启动 HTTP 降级尝试 (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/chat/completions, ws_elapsed_ms=%d)", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsHTTPFallback.WSElapsed().Milliseconds())
+			log.Printf("上游 WebSocket 转 HTTP 降级尝试 (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/chat/completions, ws_elapsed_ms=%d)", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsHTTPFallback.WSElapsed().Milliseconds())
 		}
 		isRelayAccount := account.IsRelayStyle()
 		attemptEffectiveModel := effectiveModel
@@ -7910,9 +7984,10 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		if useWebsocket && globalWSSizeRouter.PreferHTTP(len(codexBody)) {
 			useWebsocket = false
 			if attempt == 0 {
-				log.Printf("[WS] 请求体 %dKB 达到已学习的 1009 体积阈值，直接走 HTTP 上游 (endpoint=/v1/chat/completions)", len(codexBody)/1024)
+				log.Printf("[WS] 请求体 %dKB 达到已学习的 1009 体积阈值，直接走 HTTP 上游 (source=learned_threshold, endpoint=/v1/chat/completions)", len(codexBody)/1024)
 			}
 		}
+		useWebsocket = wsTurn.choose(useWebsocket, account, proxyURL, generalRetries, time.Now())
 		if openAIResponsesRelayUsesUpstreamWebsocket(account, codexBody) {
 			useWebsocket = true
 		}
@@ -7957,7 +8032,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		if lastUpstreamCancel != nil {
 			lastUpstreamCancel()
 		}
-		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
+		upstreamCtx, upstreamCancel := requestUpstreamContext(c.Request.Context(), isStream)
 		readCtx := upstreamResponseReadContext(c.Request.Context(), upstreamCtx, continuousRetryPolicy)
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
@@ -8020,7 +8095,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			upstreamCtx = WithCodexTurnStateAffinityKey(upstreamCtx, affinityKey)
 			guardCodexTurnStateEcho(affinityKey, account, downstreamHeaders)
 			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
-				return ExecuteRequest(upstreamCtx, account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
+				return ExecuteRequest(wsTurn.withGeneration(upstreamCtx), account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
 			})
 		}
 		durationMs := int(time.Since(start).Milliseconds())
@@ -8043,9 +8118,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 			if useWebsocket && kind == upstreamErrorKindMessageTooBig && !account.OpenAIResponsesUsesUpstreamWebsocket() {
 				wsElapsed := time.Since(start)
-				globalWSSizeRouter.RecordMessageTooBig(len(codexBody))
-				wsHTTPFallback.Retain(account, proxyURL, wsElapsed, websocketMessageTooBigSource(reqErr.Error()))
-				log.Printf("上游 WebSocket 1009，保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/chat/completions, ws_elapsed_ms=%d): %v", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), reqErr)
+				wsHTTPFallback.retainSizeError(account, proxyURL, wsElapsed, reqErr, len(codexBody))
+				log.Printf("上游 WebSocket 消息超限，保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/chat/completions, ws_elapsed_ms=%d): %v", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), reqErr)
+				continue
+			}
+			if reason := wsTurn.requestFailure(c.Request.Context(), reqErr, time.Now()); reason != "" {
+				wsHTTPFallback.Retain(account, proxyURL, time.Since(start), reason)
 				continue
 			}
 			retryable := isRetryableRequestErrorForContext(c.Request.Context(), reqErr, continuousRetryPolicy)
@@ -8056,7 +8134,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			// 传输类失败粘滞同号重试:不记账号失败、不解绑亲和、不硬排除(issue #331)
 			// busy acquire 超时不粘滞同号：同 key 再等只会重复排队，直接换号（issue #413）
 			stickyRetry := h.shouldStickyTransportRetry(reqErr, kind, timedOut, shouldRetry, continuousRetryPolicy)
-			if retryable && shouldPenalizeTransportKind(kind) && !(timedOut && shouldRetry) && !stickyRetry {
+			if retryable && shouldPenalizeTransportKind(kind) && !(timedOut && shouldRetry) && !stickyRetry && !wsTurn.isRetrying() {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
 			h.store.Release(account)
@@ -8074,7 +8152,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				continue
 			}
 			if retryable && !timedOut && !stickyRetry {
-				retryExclusions.MarkRequestFailure(account.ID(), reqErr, maxRetries, continuousRetryPolicy)
+				if wsTurn.isRetrying() {
+					retryExclusions.MarkSoft(account.ID())
+				} else {
+					retryExclusions.MarkRequestFailure(account.ID(), reqErr, maxRetries, continuousRetryPolicy)
+				}
 			}
 
 			// 不可重试的结构化错误直接返回
@@ -8668,6 +8750,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}
 		downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
+		if reason := wsTurn.stream(c.Request.Context(), outcome, gotTerminal, terminalFailurePayload, readErr, writeErr, downstreamWrote); reason != "" {
+			_ = streamAttempt.Close()
+			resp.Body.Close()
+			wsHTTPFallback.Retain(account, proxyURL, time.Since(start), reason)
+			continue
+		}
 		if shouldFallbackWebsocketMessageTooBigToHTTP(outcome, useWebsocket, downstreamWrote, c.Request.Context().Err(), writeErr) && !account.OpenAIResponsesUsesUpstreamWebsocket() {
 			_ = streamAttempt.Close()
 			wsElapsed := time.Since(start)
@@ -8692,7 +8780,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			recyclePooledClient(account, proxyURL)
 			if isFirstTokenTimeoutOutcome(outcome) {
 				retryExclusions.MarkSoftFirstTokenTimeout(account.ID())
-			} else {
+			} else if !wsTurn.isRetrying() {
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 			}
 			resp.Body.Close()

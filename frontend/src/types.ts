@@ -2413,6 +2413,10 @@ export interface SystemSettings {
   codex_ws_hide_upstream_errors: boolean
   codex_ws_silent_retry_enabled: boolean
   codex_ws_silent_max_retries: number
+  codex_ws_fallback_enabled: boolean
+  codex_ws_fallback_respect_retry_after: boolean
+  codex_ws_fallback_session_on_426: boolean
+  codex_ws_fallback_cooldown_seconds: number
   codex_ws_size_router_enabled: boolean
   codex_ws_busy_acquire_max_wait_sec: number
   codex_ws_busy_overflow_enabled: boolean
@@ -3959,6 +3963,7 @@ export interface UsageLog {
   upstream_sent_ms?: number
   upstream_header_ms?: number
   upstream_first_token_ms?: number
+  requested_reasoning_effort?: string
   reasoning_effort: string
   effective_reasoning_effort?: string
   inbound_endpoint: string
@@ -4224,6 +4229,8 @@ export interface APIKeyModelRequestUsage {
 }
 
 export interface APIKeyLimits {
+  /** Allowed client IPs and CIDRs. Omit to preserve on PATCH, send [] to clear. */
+  ip_allow?: string[]
   model_allow?: string[]
   model_deny?: string[]
   plan_allow?: string[]
@@ -4365,7 +4372,7 @@ export interface PublicAPIKeyUsageKey {
   reset_count: number
   last_reset_at?: ISODateString | null
   expires_at?: ISODateString | null
-  limits: APIKeyLimits
+  limits: Omit<APIKeyLimits, 'ip_allow'>
   status: 'active' | 'expired' | 'quota_exhausted'
   created_at: ISODateString
 }
@@ -4506,6 +4513,7 @@ export interface CreateAPIKeyResponse {
   quota_used: number
   expires_at?: ISODateString | null
   allowed_group_ids?: number[]
+  limits?: APIKeyLimits
 }
 
 export interface ImagePromptTemplate {
